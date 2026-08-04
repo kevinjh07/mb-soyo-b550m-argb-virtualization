@@ -1,0 +1,247 @@
+<#
+.SYNOPSIS
+    Diagnostico de virtualizacao para SOYO SY-YL B550M ARGB. Somente leitura.
+
+.DESCRIPTION
+    Responde uma pergunta so: o Docker/WSL2 parou de funcionar -- eu preciso ir
+    na BIOS, ou basta um ciclo de energia?
+
+    Na maioria dos casos a resposta e "ciclo de energia", porque a configuracao
+    do Windows (bcdedit/VBS) nao desvia sozinha. O criterio que separa os dois
+    casos e o XMP: se a RAM ainda esta na frequencia esperada, a BIOS NAO
+    resetou, e mexer nela e perda de tempo.
+
+    Nao altera nada. Roda sem privilegio, mas eleva o diagnostico se for
+    executado como Administrador (bcdedit e o log Kernel-Boot exigem isso).
+
+.PARAMETER ExpectedRamMhz
+    Frequencia de RAM esperada quando o XMP esta ativo. Default 3200.
+
+.PARAMETER History
+    Mostra a correlacao entre desligamentos e boots (util para confirmar se os
+    travamentos de desligamento continuam acontecendo).
+
+.EXAMPLE
+    .\Check-VirtHealth.ps1
+
+.EXAMPLE
+    .\Check-VirtHealth.ps1 -History
+#>
+
+[CmdletBinding()]
+param(
+    [int]    $ExpectedRamMhz = 3200,
+    [switch] $History
+)
+
+$ErrorActionPreference = 'SilentlyContinue'
+
+# Toda deteccao usa Event ID + Provider, nunca texto de mensagem: este Windows
+# esta em pt-BR e casar por string quebraria em outra localizacao.
+$EVT = @{
+    NxMissing    = 44   # Hyper-V-Hypervisor: NX ausente/desabilitado na BIOS
+    HvLoadFail   = 158  # Kernel-Boot: BL_LOG_ERROR_OSL_LOAD_HYPERV (winload.efi)
+    VsmPhase0    = 124  # Kernel-Boot: politica VBS falhou na fase 0
+    DirtyBoot    = 41   # Kernel-Power: boot sem desligamento limpo anterior
+    ShutdownReq  = 1074 # User32: pedido de desligamento
+    PowerTrans   = 109  # Kernel-Power: transicao de desligamento iniciada
+    OsShutdown   = 13   # Kernel-General: SO desligando
+    OsStart      = 12   # Kernel-General: SO iniciado
+}
+
+$script:IsAdmin = ([Security.Principal.WindowsPrincipal] `
+    [Security.Principal.WindowsIdentity]::GetCurrent()
+).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+
+function Write-Header($Text) {
+    Write-Host ''
+    Write-Host "  $Text" -ForegroundColor Cyan
+    Write-Host "  $('-' * $Text.Length)" -ForegroundColor DarkGray
+}
+
+function Write-Check($Label, $Value, $State) {
+    # State: Good | Bad | Warn | Info
+    $color = switch ($State) {
+        'Good' { 'Green' }
+        'Bad'  { 'Red' }
+        'Warn' { 'Yellow' }
+        default { 'Gray' }
+    }
+    $mark = switch ($State) {
+        'Good' { 'ok  ' }
+        'Bad'  { 'FALHA' }
+        'Warn' { 'aten' }
+        default { '    ' }
+    }
+    Write-Host ('  [{0,-5}] {1,-34}' -f $mark, $Label) -NoNewline -ForegroundColor $color
+    Write-Host $Value -ForegroundColor Gray
+}
+
+function Get-EventsSinceBoot {
+    param([int[]] $Id, [string] $LogName = 'System', [string] $Provider)
+    $filter = @{ LogName = $LogName; Id = $Id; StartTime = $script:BootTime.AddSeconds(-30) }
+    if ($Provider) { $filter['ProviderName'] = $Provider }
+    @(Get-WinEvent -FilterHashtable $filter -ErrorAction SilentlyContinue)
+}
+
+# ---------------------------------------------------------------- coleta ----
+
+$os              = Get-CimInstance Win32_OperatingSystem
+$script:BootTime = $os.LastBootUpTime
+$cs              = Get-CimInstance Win32_ComputerSystem
+
+$hypervisorUp = [bool] $cs.HypervisorPresent
+
+$evNx      = Get-EventsSinceBoot -Id $EVT.NxMissing  -Provider 'Microsoft-Windows-Hyper-V-Hypervisor'
+$evVsm     = Get-EventsSinceBoot -Id $EVT.VsmPhase0  -Provider 'Microsoft-Windows-Kernel-Boot'
+$evDirty   = Get-EventsSinceBoot -Id $EVT.DirtyBoot  -Provider 'Microsoft-Windows-Kernel-Power'
+$evHvLoad  = Get-EventsSinceBoot -Id $EVT.HvLoadFail -LogName 'Microsoft-Windows-Kernel-Boot/Operational'
+
+$ram        = @(Get-CimInstance Win32_PhysicalMemory)
+$ramMhz     = ($ram | Measure-Object -Property ConfiguredClockSpeed -Minimum).Minimum
+$ramOk      = $ramMhz -ge ($ExpectedRamMhz - 50)
+
+$dgReg      = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard'
+$hvciReg    = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity'
+$vbsOn      = [int] $dgReg.EnableVirtualizationBasedSecurity -eq 1
+$hvciOn     = [int] $hvciReg.Enabled -eq 1
+
+$hiberOn    = [int] (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Power').HibernateEnabled -eq 1
+$fastBootOn = [int] (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power').HiberbootEnabled -eq 1
+
+$bcd = @{}
+if ($script:IsAdmin) {
+    foreach ($line in (bcdedit /enum '{current}' 2>$null)) {
+        # As chaves do bcdedit nao sao localizadas -- seguro casar por nome.
+        if ($line -match '^\s*(nx|hypervisorlaunchtype|vsmlaunchtype)\s+(\S+)') {
+            $bcd[$Matches[1]] = $Matches[2]
+        }
+    }
+}
+
+# Get-WindowsOptionalFeature exige elevacao; sem ela devolve nada em silencio.
+# State e um enum (FeatureState) onde Disabled = 0, entao testar veracidade
+# daria falso justamente no caso desabilitado: comparar com $null.
+$whp = if ($script:IsAdmin) {
+    $s = (Get-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform).State
+    if ($null -ne $s) { [string] $s } else { '(indeterminado)' }
+} else { 'n/d (precisa admin)' }
+
+# ---------------------------------------------------------------- saida -----
+
+Write-Host ''
+Write-Host '  ============================================================' -ForegroundColor DarkCyan
+Write-Host '   Check-VirtHealth  -  SOYO SY-YL B550M ARGB' -ForegroundColor White
+Write-Host '  ============================================================' -ForegroundColor DarkCyan
+Write-Host "   Boot atual: $($script:BootTime.ToString('dd/MM/yyyy HH:mm:ss'))" -ForegroundColor DarkGray
+if (-not $script:IsAdmin) {
+    Write-Host '   (sem privilegio: bcdedit e Kernel-Boot nao verificados)' -ForegroundColor DarkYellow
+}
+
+Write-Header 'Estado atual'
+Write-Check 'Hipervisor ativo'      $(if ($hypervisorUp) { 'sim' } else { 'NAO' }) `
+                                    $(if ($hypervisorUp) { 'Good' } else { 'Bad' })
+Write-Check 'RAM (XMP)'             "$ramMhz MHz (esperado $ExpectedRamMhz)" `
+                                    $(if ($ramOk) { 'Good' } else { 'Bad' })
+
+if ($script:IsAdmin) {
+    foreach ($k in 'nx','hypervisorlaunchtype','vsmlaunchtype') {
+        $want = @{ nx = 'AlwaysOn'; hypervisorlaunchtype = 'Auto'; vsmlaunchtype = 'Off' }[$k]
+        $got  = if ($bcd.ContainsKey($k)) { $bcd[$k] } else { '(ausente)' }
+        Write-Check "bcdedit $k" $got $(if ($got -eq $want) { 'Good' } else { 'Warn' })
+    }
+}
+
+Write-Check 'VBS / Integridade de Memoria' $(if ($vbsOn -or $hvciOn) { 'LIGADO' } else { 'desligado' }) `
+                                    $(if ($vbsOn -or $hvciOn) { 'Warn' } else { 'Good' })
+Write-Check 'Hibernacao / Fast Startup' $(if ($hiberOn -or $fastBootOn) { 'LIGADO' } else { 'desligado' }) `
+                                    $(if ($hiberOn -or $fastBootOn) { 'Warn' } else { 'Good' })
+Write-Check 'WHP (VirtualBox/Android)' $whp 'Info'
+
+Write-Header 'Eventos deste boot'
+Write-Check 'NX ausente (44)'          $(if ($evNx.Count)     { "$($evNx.Count)x" }     else { 'nenhum' }) $(if ($evNx.Count)     { 'Bad' }  else { 'Good' })
+Write-Check 'Hipervisor nao carregou (158)' `
+    $(if ($evHvLoad.Count) { "$($evHvLoad.Count)x" } elseif ($script:IsAdmin) { 'nenhum' } else { 'n/d (precisa admin)' }) `
+    $(if ($evHvLoad.Count) { 'Bad' } elseif ($script:IsAdmin) { 'Good' } else { 'Info' })
+Write-Check 'VSM falhou na fase 0 (124)'    $(if ($evVsm.Count)    { "$($evVsm.Count)x" }    else { 'nenhum' }) $(if ($evVsm.Count)    { 'Warn' } else { 'Good' })
+Write-Check 'Desligamento anterior travou (41)' $(if ($evDirty.Count) { 'sim' } else { 'nao' }) $(if ($evDirty.Count) { 'Warn' } else { 'Good' })
+
+# ------------------------------------------------------------- veredito ----
+
+Write-Host ''
+Write-Host '  ============================================================' -ForegroundColor DarkCyan
+
+if ($hypervisorUp) {
+    Write-Host '   [OK] Hipervisor ativo. Docker e WSL2 devem funcionar.' -ForegroundColor Green
+    if ($vbsOn -or $hvciOn) {
+        Write-Host '        Mas o VBS voltou a ligar. Refaca a blindagem da Etapa 5' -ForegroundColor Yellow
+        Write-Host '        antes que ele cause tela preta no proximo boot.' -ForegroundColor Yellow
+    }
+    if ($hiberOn -or $fastBootOn) {
+        Write-Host '        Fast Startup/hibernacao voltaram: rode  powercfg /h off' -ForegroundColor Yellow
+    }
+}
+elseif (-not $ramOk) {
+    Write-Host '   [BIOS] O XMP caiu junto com o NX -- a BIOS resetou de verdade.' -ForegroundColor Red
+    Write-Host ''
+    Write-Host '   Va na BIOS (DEL) e reponha:' -ForegroundColor White
+    Write-Host '     Advanced > CPU Configuration > NX Mode   = Enabled' -ForegroundColor Gray
+    Write-Host '     Advanced > CPU Configuration > SVM Mode  = Enabled' -ForegroundColor Gray
+    Write-Host '     OC > Memory Overclock > XMP              = Profile 1' -ForegroundColor Gray
+}
+else {
+    Write-Host '   [ACAO] Hipervisor nao subiu, mas o XMP esta intacto:' -ForegroundColor Yellow
+    Write-Host '          a BIOS NAO resetou. Nao precisa ir na BIOS.' -ForegroundColor Yellow
+    Write-Host ''
+    Write-Host '   Faca um ciclo de energia real:' -ForegroundColor White
+    Write-Host '     1. shutdown /s /t 0' -ForegroundColor Gray
+    Write-Host '     2. Chave da fonte em O (ou tire da tomada)' -ForegroundColor Gray
+    Write-Host '     3. Espere 30 segundos' -ForegroundColor Gray
+    Write-Host '     4. Chave em I, ligue no botao' -ForegroundColor Gray
+    Write-Host ''
+    Write-Host '   Se depois disso ainda falhar, ai sim va na BIOS.' -ForegroundColor DarkGray
+}
+Write-Host '  ============================================================' -ForegroundColor DarkCyan
+
+# -------------------------------------------------------------- historico --
+
+if ($History) {
+    Write-Header 'Historico de desligamentos'
+
+    $ids = $EVT.ShutdownReq, $EVT.PowerTrans, $EVT.OsShutdown, $EVT.OsStart, $EVT.DirtyBoot
+    $all = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = $ids } -ErrorAction SilentlyContinue |
+             Sort-Object TimeCreated)
+
+    if (-not $all.Count) {
+        Write-Host '  (sem eventos -- log insuficiente)' -ForegroundColor DarkGray
+        return
+    }
+
+    # Um desligamento so foi limpo se o pedido (1074) chegou ate 109 + 13.
+    $pending = $null
+    $rows    = @()
+    foreach ($e in $all) {
+        switch ($e.Id) {
+            1074 { $pending = [pscustomobject]@{ Req = $e.TimeCreated; Clean = $false } }
+            13   { if ($pending) { $pending.Clean = $true } }
+            12   {
+                if ($pending) { $rows += $pending; $pending = $null }
+            }
+        }
+    }
+    if ($pending) { $rows += $pending }
+
+    Write-Host '  Pedido de desligamento      Completou limpo?' -ForegroundColor DarkGray
+    foreach ($r in $rows) {
+        $txt = if ($r.Clean) { 'sim' } else { 'TRAVOU (corte forcado)' }
+        $col = if ($r.Clean) { 'Green' } else { 'Red' }
+        Write-Host ('  {0,-27} {1}' -f $r.Req.ToString('dd/MM/yyyy HH:mm:ss'), $txt) -ForegroundColor $col
+    }
+
+    $hung = @($rows | Where-Object { -not $_.Clean }).Count
+    Write-Host ''
+    Write-Host "  $hung de $($rows.Count) desligamentos travaram." -ForegroundColor $(if ($hung) { 'Yellow' } else { 'Green' })
+    if ($hung) {
+        Write-Host '  Essa e a causa raiz. Ver secao "Travamento de desligamento" no README.' -ForegroundColor DarkGray
+    }
+}

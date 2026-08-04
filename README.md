@@ -8,10 +8,11 @@ Guia de configuração para habilitar Docker Desktop (WSL2 / Hyper-V), virtualiz
 NX Mode e memória a 3200 MHz nesta placa-mãe específica. Escrito depois de resolver, na
 marra, o problema de "Falha na inicialização do hipervisor" (Event ID 44).
 
-> **Se você só quer resolver rápido:** pule para [Setup do zero (instalação limpa)](#setup-do-zero-instalação-limpa).
+> **Instalação limpa:** vá para [Setup do zero](#setup-do-zero-instalação-limpa).
 >
-> **Se o Docker parou de funcionar depois de trocar peça ou resetar a BIOS:** vá direto para
-> [Troubleshooting](#troubleshooting) → "Docker quebrou após troca de hardware / reset de BIOS".
+> **Funcionava e parou:** rode [`Check-VirtHealth.ps1`](#diagnóstico-rápido) antes de qualquer
+> outra coisa. Ele diz em 2 segundos se você precisa da BIOS ou só de um ciclo de energia —
+> e na maioria das vezes é só o ciclo de energia.
 
 ---
 
@@ -26,44 +27,52 @@ Este guia foi validado neste conjunto. Coisas podem mudar em outras revisões de
 | Interface BIOS | Version 2.22.1286 (C) 2025 AMI |
 | CPU | AMD Ryzen 7 5700X (também validado com Ryzen 5 5600) |
 | AGESA | ComboAm4v2PI 1.2.0.Ca |
-| RAM | 2×8 GB DDR4, perfil XMP 3200 MHz (16-18-18-38, 1.35V) |
+| RAM | DDR4, perfil XMP 3200 MHz (1.35V) |
 | SO | Windows 11 Pro (25H2, build 26200.x) |
 
 ---
 
-## O problema, em uma frase
+## São dois problemas diferentes
 
-Nesta placa, o **NX Mode vem DESABILITADO de fábrica**. Sem ele, o hypervisor do Windows
-não sobe, e o Docker Desktop falha com *"Virtualization support not detected"* — mesmo com
-o SVM (virtualização AMD) já ligado.
+Este é o ponto que custou mais tempo para entender. Não confunda os dois:
 
-O log do Windows mostra o sintoma exato:
+**Problema 1 — configuração inicial.** Nesta placa o **NX Mode vem DESABILITADO de fábrica**.
+Sem ele o hypervisor não sobe e o Docker falha com *"Virtualization support not detected"*,
+mesmo com o SVM ligado. E ativar o NX com o VBS do Windows ainda ligado causa tela preta de
+boot. Resolve-se uma vez, na ordem certa — é a seção [Setup do zero](#setup-do-zero-instalação-limpa).
 
-```
-Event ID 44 (Microsoft-Windows-Hyper-V-Hypervisor):
-"Falha na inicialização do hipervisor; O recurso Sem Execução (NX)
- não está presente ou não está habilitado no BIOS."
-```
-
-Ao contrário do que muita gente diz, **esta placa AMD TEM sim um toggle de NX** na BIOS.
-Fica escondido em `Advanced → CPU Configuration → NX Mode`.
-
-Mas ativar o NX sozinho não basta: com o NX ligado, o hypervisor finalmente sobe e colide
-com o **VBS / Integridade de Memória** do Windows, causando tela preta de boot
-(*"Seu dispositivo encontrou um problema e não pôde ser reparado"* → `SrtTrail.txt`).
-Por isso o VBS precisa ser desligado **antes** de ativar o NX.
+**Problema 2 — a quebra que volta sempre.** Depois de configurado, o Docker morre de novo
+periodicamente. **A causa não é o VBS ressuscitando, e quase nunca exige mexer na BIOS.**
+É consequência de um desligamento que trava e é cortado na força. Ver
+[Troubleshooting](#troubleshooting).
 
 ---
 
-## Ordem correta (importante)
+## Diagnóstico rápido
 
-A sequência importa. Fazer fora de ordem é o que causa a tela preta de boot:
+```powershell
+.\scripts\Check-VirtHealth.ps1
+```
 
-1. Desligar o **VBS / Integridade de Memória** no Windows (com o NX ainda desligado).
-2. Desligar hibernação / Fast Startup (`powercfg /h off`).
-3. **Desligamento frio** (não reiniciar).
-4. Só então ligar o **NX Mode** na BIOS.
-5. Boot frio → testar Docker.
+Somente leitura, não altera nada. Roda sem privilégio, mas como Administrador verifica também
+o `bcdedit` e o log `Kernel-Boot`.
+
+Ele termina com um veredito de três estados:
+
+| Veredito | Significa | O que fazer |
+|---|---|---|
+| `[OK]` | Hipervisor ativo | Nada |
+| `[AÇÃO]` | Hipervisor caído, **mas o XMP intacto** | [Ciclo de energia](#o-ciclo-de-energia). Não vá na BIOS. |
+| `[BIOS]` | Hipervisor caído **e o XMP caiu junto** | A placa resetou de verdade — aí sim, BIOS |
+
+O critério que separa `[AÇÃO]` de `[BIOS]` é a frequência da RAM. Se o XMP ainda está em 3200,
+a BIOS não voltou aos defaults, o NX continua *Enabled* lá, e entrar na BIOS não vai consertar nada.
+
+Use `-History` para ver quantos desligamentos travaram — é assim que se acompanha a causa raiz:
+
+```powershell
+.\scripts\Check-VirtHealth.ps1 -History
+```
 
 ---
 
@@ -119,11 +128,8 @@ wsl --install
 shutdown /s /t 0
 ```
 
-Espere ~10 segundos com a fonte ligada e ligue no botão.
-
-> **Por que frio e não reiniciar?** A redetecção do NX pelo hypervisor exige um POST completo.
-> "Reiniciar" preserva estado da plataforma e **não** funciona aqui. `shutdown /s /t 0` com o
-> Fast Startup já desligado (`powercfg /h off`) faz o desligamento real.
+Espere ~10 segundos e ligue no botão. Ver [o ciclo de energia](#o-ciclo-de-energia) para
+entender por que "reiniciar" não serve.
 
 ### Etapa 4 — BIOS: agora sim, ligar o NX
 
@@ -142,22 +148,12 @@ No Windows, vá em:
 
 **Segurança do Windows → Segurança do dispositivo → Isolamento de núcleo → Integridade da memória → Desligado**
 
-Isto trava o VBS desligado pela interface gráfica. Sem isso, o Windows **reativa o VBS sozinho**
-após troca de hardware ou grandes updates, e o NX quebra de novo.
+Trava o VBS desligado pela interface gráfica, para o Windows não reativá-lo após grandes updates.
 
 ### Etapa 6 — Verificação
 
 ```powershell
-# Deve mostrar "Um hipervisor foi detectado" (e NÃO a lista de requisitos do Hyper-V)
-systeminfo | Select-String "Hipervisor"
-
-# Confirma que o VBS está off
-bcdedit /enum '{current}' | Select-String "vsm"
-
-# Confirma NX e hypervisor
-bcdedit /enum '{current}' | Select-String "nx|hypervisor"
-
-# Teste final
+.\scripts\Check-VirtHealth.ps1
 docker run hello-world
 ```
 
@@ -167,8 +163,7 @@ No Docker Desktop, confirme em **Settings → General** que **"Use WSL 2 based e
 
 ## Bloco único (copiar e colar)
 
-Para instalação limpa, com o VBS/NX já entendidos, este é o bloco completo de comandos do
-Windows (PowerShell **Administrador**). Rode, depois faça `shutdown /s /t 0` e ligue o NX na BIOS.
+Para instalação limpa. Rode como Administrador, depois `shutdown /s /t 0` e ligue o NX na BIOS.
 
 ```powershell
 reg add "HKLM\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity" /v Enabled /t REG_DWORD /d 0 /f
@@ -184,35 +179,118 @@ shutdown /s /t 0
 
 ---
 
+## O ciclo de energia
+
+Existem três níveis de "desligar", e só o terceiro força um POST realmente frio:
+
+| | O que acontece | Serve? |
+|---|---|---|
+| **Reiniciar** | O CPU nunca perde energia. Sem POST completo. | Não |
+| **Desligar** (`shutdown /s`) | O Windows sai, mas a fonte segue entregando **+5VSB**: placa, chipset e PSP continuam energizados. | Às vezes |
+| **Cortar a energia** | Chave da fonte em `O` (ou tirar da tomada), ~30s para drenar, e ligar. | Sim |
+
+Quando o PC está "desligado" no padrão ATX, ele não está sem energia — está em standby. É por
+isso que ele acorda pelo teclado e que o LED da placa continua aceso. Esse estado residual é
+exatamente onde mora o problema: a informação de NX que o Windows lê vem do handoff do firmware
+no POST, e depois de um corte na força seguido de religa rápida esse handoff sai errado.
+
+O `powercfg /h off` é a versão *em software* da mesma ideia — mata o Fast Startup, que faz o
+Windows hibernar o kernel em vez de desligar. Necessário, mas não substitui o corte físico,
+porque não desenergiza a placa.
+
+**Na prática:** `shutdown /s /t 0` → chave da fonte em `O` → conta até 30 → chave em `I` → ligar.
+
+---
+
 ## Troubleshooting
 
-### Docker quebrou após troca de hardware / reset de BIOS
+### O Docker parou de funcionar (caso mais comum)
 
-**Sintoma:** tudo funcionava, você trocou o CPU (ou resetou a BIOS / F9 Optimized Defaults), e
-agora com o NX ligado o Windows dá tela preta de boot. Sem o NX, boota mas o Docker não funciona.
+**Não comece pela BIOS.** Rode primeiro:
 
-**Causa:** o reset/troca de peça reativa o **VBS** e o **Fast Startup**. É o VBS ressuscitando,
-não o CPU novo.
+```powershell
+.\scripts\Check-VirtHealth.ps1
+```
 
-**Correção (ciclo de recuperação):**
+Se o veredito for `[AÇÃO]` — hipervisor caído mas XMP intacto — faça só o
+[ciclo de energia](#o-ciclo-de-energia). A BIOS não está errada.
 
-1. BIOS → `Advanced → CPU Configuration → NX Mode → **Disabled**` → F10.
-2. Se cair no WinRE: **Continuar → Windows 11** (NÃO deixe o Reparo automático mexer).
-3. No Windows, PowerShell Administrador:
+Se for `[BIOS]`, aí sim a placa resetou aos defaults; reponha NX, SVM e XMP conforme as
+[Etapas 1 e 4](#etapa-1--bios-antes-de-instalarentrar-no-windows).
+
+<details>
+<summary><b>Por que a BIOS quase nunca é o problema — a evidência</b></summary>
+
+Numa sessão de diagnóstico com os logs reais desta máquina:
+
+- O `bcdedit` estava **intacto** (`nx AlwaysOn`, `hypervisorlaunchtype Auto`, `vsmlaunchtype Off`)
+  mesmo depois de várias falhas. Nada os resetou.
+- O VBS estava **desligado** o tempo todo (`EnableVirtualizationBasedSecurity = 0`).
+- O XMP continuava em **3200 MHz** — ou seja, a BIOS nunca voltou aos defaults.
+- Nos boots que falharam, o `Kernel-Boot` registrou `Id=158 BL_LOG_ERROR_OSL_LOAD_HYPERV`
+  com `STATUS_INVALID_DEVICE_REQUEST`. Isso vem do `winload.efi`, **antes** do Windows subir.
+
+Consequência prática: **reaplicar `reg add` + `bcdedit` + `powercfg` não conserta nada**, porque
+esses valores nunca mudaram. Era placebo. O que resolvia era o ciclo de energia embutido no
+ritual (o toggle NX off → boot → NX on força dois POSTs completos).
+
+A correlação foi 100% consistente: todo Event 44 veio depois de um desligamento travado, e
+nenhum desligamento limpo produziu Event 44.
+
+</details>
+
+### Travamento de desligamento (a causa raiz)
+
+O gatilho de tudo. O Windows registra o pedido de desligamento (`Event 1074`) e nunca chega a
+`109` + `13` — fica pendurado alguns minutos até você cortar na força. O próximo boot vem com
+`Event 41` e, com frequência, `Event 44`.
+
+Para medir:
+
+```powershell
+.\scripts\Check-VirtHealth.ps1 -History
+```
+
+Para investigar, ligue a instrumentação (exige Administrador):
+
+```powershell
+.\scripts\Enable-Diagnostics.ps1 -FullDump
+```
+
+Isso liga o `VerboseStatus` (a tela de desligamento passa a dizer **qual** componente está
+segurando, em vez de só "Desligando..."), aumenta a retenção dos logs e muda o despejo para
+dump de kernel.
+
+Suspeitos, em ordem, com o raciocínio:
+
+1. **Driver de vídeo AMD.** Verifique se há mais de um pacote Radeon instalado
+   (`pnputil /enum-drivers`, procure entradas `u0*.inf` duplicadas). Pacotes antigos que não
+   foram removidos são estado sujo. Correção: DDU em modo de segurança + instalação limpa.
+2. **Teardown do WSL2/Hyper-V.** Teste rodar `wsl --shutdown` antes de desligar. Se os
+   travamentos sumirem, é isso.
+3. **Bugcheck `0x133` (DPC_WATCHDOG_VIOLATION).** Se aparecer, é driver não completando uma DPC.
+   Precisa de WinDbg + `!analyze -v` sobre o dump para nomear o culpado — o minidump comum não
+   guarda a lista de módulos em formato utilizável, por isso o `-FullDump`.
+
+> **Não perca tempo com serviços de usuário.** O `WaitToKillServiceTimeout` desta máquina é de
+> 5 segundos. Um travamento de vários minutos não pode ser um serviço em modo usuário — é
+> driver, em modo kernel.
+
+### Tela preta de boot: "Seu dispositivo encontrou um problema" (SrtTrail.txt)
+
+Esse é o cenário do **setup inicial**: VBS ativo colidindo com o NX recém-ligado. Se aparecer
+o **Reparo de Inicialização**, recuse — escolha continuar para o Windows. Depois:
+
+1. BIOS → `NX Mode → Disabled` → F10.
+2. No Windows, PowerShell Administrador:
    ```powershell
    reg add "HKLM\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity" /v Enabled /t REG_DWORD /d 0 /f
    bcdedit /set vsmlaunchtype off
    powercfg /h off
    ```
-4. `shutdown /s /t 0` (frio).
-5. BIOS → `NX Mode → Enabled` (+ confirme SVM e XMP) → boot frio.
-6. Aplique a [blindagem permanente](#etapa-5--blindagem-permanente-faça-uma-vez) para não repetir.
-
-### Tela preta de boot: "Seu dispositivo encontrou um problema" (SrtTrail.txt)
-
-É quase sempre VBS ativo colidindo com o NX recém-ligado. Siga o ciclo de recuperação acima.
-Se aparecer o **Reparo de Inicialização**, recuse — ele já falhou e só pode piorar; escolha
-continuar para o Windows.
+3. [Ciclo de energia](#o-ciclo-de-energia).
+4. BIOS → `NX Mode → Enabled` → boot frio.
+5. Aplique a [blindagem permanente](#etapa-5--blindagem-permanente-faça-uma-vez).
 
 ### RAM não fecha 3200 (volta pra 2667) ou não boota com XMP
 
@@ -225,19 +303,48 @@ XMP Profile 1 não estabilizar:
   Isto resolve a maioria dos "3200 não treina" em AM4.
 - Mantenha **Memory Voltage 1.35V**.
 - Se nada resolver, aceite **3000 ou 2933** manual — de 2667 pra 2933 já se pega a maior parte do
-  ganho, com FCLK 1:1. Não vale ter travamento aleatório por 2% de FPS.
+  ganho, com FCLK 1:1.
 
-> **Atenção:** com o hypervisor/VBS ligado, a RAM fica **muito** menos tolerante a instabilidade.
-> Uma config de RAM "quase estável" que rodava sem Docker pode dar tela preta com o NX ligado.
+> Se você baixar a frequência da RAM permanentemente, ajuste o script:
+> `.\scripts\Check-VirtHealth.ps1 -ExpectedRamMhz 2933`. Senão ele vai achar que a BIOS resetou.
+
+> **Atenção:** com o hypervisor ligado, a RAM fica **muito** menos tolerante a instabilidade.
+> Uma config "quase estável" que rodava sem Docker pode dar tela preta com o NX ligado.
 > Se travar só depois de ligar o NX, teste com a RAM em 2667 para isolar.
 
 ### `systeminfo` ainda lista requisitos do Hyper-V
 
 Se aparece o bloco "Requisitos do Hyper-V" com uma lista, o hypervisor **não** subiu. Quando ele
-sobe, esse bloco vira a linha "Um hipervisor foi detectado". Verifique NX na BIOS e se o
-desligamento foi frio de verdade (`powercfg /h off` aplicado).
+sobe, esse bloco vira "Um hipervisor foi detectado".
 
-### Onde fica cada coisa nesta BIOS (mapa rápido)
+---
+
+## VirtualBox e emuladores Android
+
+Com o Hyper-V ligado (obrigatório para WSL2/Docker), ele é dono exclusivo do AMD-V. Outros
+hipervisores só funcionam através da **Plataforma do Hipervisor do Windows (WHP)**, que roda
+por cima do Hyper-V em vez de brigar por acesso direto.
+
+```powershell
+dism /online /enable-feature /featurename:HypervisorPlatform /all /norestart
+```
+
+Depois, [ciclo de energia](#o-ciclo-de-energia). Convive sem conflito com Hyper-V, WSL2 e Docker.
+
+**Emulador Android:** no Ryzen, WHP não é opção, é o único caminho — o HAXM da Intel não existe
+para AMD. O Android Emulator suporta WHPX oficialmente e roda bem.
+
+**VirtualBox:** funciona sob WHP desde a série 6, com perda de desempenho perceptível. A
+alternativa (desligar o Hyper-V para rodar nativo) mataria Docker e WSL2. Se as VMs forem
+exigentes, considere migrá-las para o próprio Hyper-V, onde rodam nativas.
+
+> **Alerta:** habilitar o WHP amplia o estrago do problema recorrente. Hoje um boot ruim derruba
+> Docker e WSL2; com WHP no jogo derruba também o emulador e o VirtualBox, porque tudo depende do
+> mesmo hipervisor subir. Resolva o travamento de desligamento antes de empilhar coisas em cima.
+
+---
+
+## Onde fica cada coisa nesta BIOS (mapa rápido)
 
 | O que | Caminho |
 |---|---|
@@ -257,17 +364,34 @@ desligamento foi frio de verdade (`powercfg /h off` aplicado).
 
 - A interface da BIOS é enxuta e os menus AGESA vêm "crus" (o XMP aparece dentro de
   *Memory Overclock*, não como "DOCP"; timings ficam no submenu AMD Overclocking).
-- **Não existe utilitário de flash de BIOS na interface gráfica** (nem em Advanced, nem em
-  Save & Exit). O flash, se necessário, é feito por método externo — procure o vídeo/tutorial
-  específico da SOYO B550M ARGB antes de tentar, e confirme que a versão nova é **maior** que a
-  sua (`Main → Project Version`) para não arriscar brick à toa.
-- O **NX quebrando após troca de CPU** é comportamento esperado aqui: a troca reseta a BIOS aos
-  defaults (NX volta a Disabled) e o Windows reavalia o Device Guard (VBS volta). Guarde este
-  documento justamente para esses momentos.
-- ARGB (header JARGB): nesta placa, controlado pelo **software da SOYO** — não precisa de flash
-  de BIOS, e OpenRGB/SignalRGB não reconhecem o controlador.
+- **Não existe utilitário de flash de BIOS na interface gráfica.** O flash, se necessário, é feito
+  por método externo — confirme que a versão nova é **maior** que a sua (`Main → Project Version`)
+  para não arriscar brick à toa.
+- **O firmware falha ao gravar variável UEFI em todo boot.** O log registra
+  `Kernel-Boot Id=292: "Falha ao atualizar o valor SBAT no FW"` em 100% dos boots, bons e ruins.
+  O Windows tenta escrever a variável SBAT na NVRAM e a placa recusa. É evidência independente de
+  que o tratamento de variáveis UEFI aqui é frágil — e combina com a placa reportar NX errado
+  depois de um corte de energia sujo.
+- **O NX quebrando após troca de CPU** é esperado: a troca reseta a BIOS aos defaults. Esse caso
+  é real e o script vai acusar `[BIOS]` (porque o XMP cai junto). É diferente da quebra
+  recorrente do dia a dia.
+- ARGB (header JARGB): controlado pelo **software da SOYO** — OpenRGB/SignalRGB não reconhecem
+  o controlador.
 
 ---
 
-*Documento gerado a partir de uma sessão real de troubleshooting. Ajuste conforme sua revisão de
+## Scripts
+
+| Script | Altera o sistema? | Para quê |
+|---|---|---|
+| [`Check-VirtHealth.ps1`](scripts/Check-VirtHealth.ps1) | Não | Diagnóstico. Diz se é caso de ciclo de energia ou de BIOS |
+| [`Enable-Diagnostics.ps1`](scripts/Enable-Diagnostics.ps1) | **Sim** (reversível com `-Revert`) | Liga `VerboseStatus`, retenção de log e dump de kernel |
+
+Ambos são escritos para Windows PowerShell 5.1 e detectam eventos por **ID + Provider**, nunca
+por texto de mensagem — este Windows está em pt-BR e casar por string quebraria em outra
+localização.
+
+---
+
+*Documento gerado a partir de sessões reais de troubleshooting. Ajuste conforme sua revisão de
 BIOS/CPU mudar.*
