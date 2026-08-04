@@ -27,7 +27,8 @@ Este guia foi validado neste conjunto. Coisas podem mudar em outras revisões de
 | Interface BIOS | Version 2.22.1286 (C) 2025 AMI |
 | CPU | AMD Ryzen 7 5700X (também validado com Ryzen 5 5600) |
 | AGESA | ComboAm4v2PI 1.2.0.Ca |
-| RAM | DDR4, perfil XMP 3200 MHz (1.35V) |
+| RAM | 2×16 GB DDR4 genérica (SPD sem fabricante/PN), base JEDEC 2667, XMP 3200 MHz @ 1.35V |
+| GPU | AMD RX 9060 XT (o guia também vale com NVIDIA — ver [suspeitos](#suspeitos-em-ordem)) |
 | SO | Windows 11 Pro (25H2, build 26200.x) |
 
 ---
@@ -261,43 +262,66 @@ Isso liga o `VerboseStatus` (a tela de desligamento passa a dizer **qual** compo
 segurando, em vez de só "Desligando..."), aumenta a retenção dos logs e muda o despejo para
 dump de kernel.
 
-Suspeitos, em ordem, com o raciocínio:
+#### Primeiro, elimine metade do espaço de busca
 
-1. **Driver de vídeo AMD.** O sinal útil é **temporal**, não a quantidade de pacotes instalados:
-   compare a data de escrita do pacote no DriverStore com a data do primeiro travamento.
+Antes de suspeitar de qualquer software, pergunte: **o problema sobreviveu a quê?**
+
+Nesta máquina ele atravessou uma troca de GPU (NVIDIA RTX 5050 → AMD RX 9060 XT) e **duas
+instalações limpas do Windows**. Isso descarta de uma vez o driver de vídeo, sujeira de driver,
+deriva de registro e qualquer teoria de estado acumulado do sistema. Sobra o que não mudou:
+placa-mãe e firmware, CPU, RAM, fonte, armazenamento, e o Hyper-V/WSL2 que você sempre instala.
+
+Esse raciocínio vale mais que qualquer log. Faça-o primeiro.
+
+#### Suspeitos, em ordem
+
+1. **Instabilidade de RAM com o hypervisor ligado.** O suspeito mais forte, e o teste é grátis.
+
+   Verifique o que a memória realmente é:
 
    ```powershell
-   # Quando cada pacote Radeon foi instalado
-   Get-ChildItem 'C:\Windows\System32\DriverStore\FileRepository' -Directory |
-     Where-Object Name -match 'u0\d+\.inf' |
-     Select-Object Name, LastWriteTime
-
-   # Qual deles a GPU esta usando de fato
-   Get-CimInstance Win32_PnPSignedDriver |
-     Where-Object DeviceClass -eq 'DISPLAY' |
-     Select-Object DeviceName, DriverVersion, InfName
+   Get-CimInstance Win32_PhysicalMemory |
+     Select-Object DeviceLocator, @{n='GB';e={$_.Capacity/1GB}},
+       Speed, ConfiguredClockSpeed, Manufacturer, PartNumber
    ```
 
-   Se o driver foi atualizado pouco antes de os travamentos começarem, **faça rollback** em
-   *Gerenciador de Dispositivos → Adaptadores de vídeo → Propriedades → Driver → Reverter Driver*.
-   Use a máquina alguns dias e rode `Check-VirtHealth.ps1 -History`: se os travamentos pararem,
-   está confirmado.
+   `Speed` é a base JEDEC do SPD; `ConfiguredClockSpeed` é o que está rodando. Se o segundo é
+   maior, você está em overclock — o XMP é overclock. Sinais de alerta: `Manufacturer` como
+   `Unknown`, `PartNumber` vazio (SPD mal programado), ou módulos de 16 GB, que costumam ser
+   dual-rank e são bem mais exigentes para o controlador do AM4 do que 8 GB.
 
-   > **Ver dois pacotes Radeon no DriverStore é normal.** O Windows retém a versão anterior de
-   > propósito, justamente para permitir esse rollback. Duplicata **não** é sintoma de nada — e é
-   > o que torna o teste barato e reversível.
+   **Teste:** desligue o XMP, deixe em JEDEC, use a máquina alguns dias e compare o placar do
+   `Check-VirtHealth.ps1 -History`. Se os travamentos zerarem, é a memória — e aí dá para
+   recuperar frequência com calma via [ProcODT](#ram-não-fecha-3200-volta-pra-2667-ou-não-boota-com-xmp).
 
-   DDU em modo de segurança + instalação limpa só se o rollback estiver bloqueado (botão
-   *Reverter Driver* acinzentado) ou se o resultado for ambíguo.
-2. **Teardown do WSL2/Hyper-V.** Teste rodar `wsl --shutdown` antes de desligar. Se os
-   travamentos sumirem, é isso.
-3. **Bugcheck `0x133` (DPC_WATCHDOG_VIOLATION).** Se aparecer, é driver não completando uma DPC.
-   Precisa de WinDbg + `!analyze -v` sobre o dump para nomear o culpado — o minidump comum não
-   guarda a lista de módulos em formato utilizável, por isso o `-FullDump`.
+   > Ausência de erros em **WHEA não inocenta a RAM**: memória não-ECC de consumo não reporta
+   > erro de bit por WHEA. Não conclua nada de um WHEA limpo.
+
+2. **Teardown do WSL2/Hyper-V.** O outro grande constante de software. Teste `wsl --shutdown`
+   antes de desligar. Faça isso **depois** do teste de RAM — os dois juntos se confundem.
+
+3. **Fonte.** Uma fonte degradada explicaria travamento justamente na transição de energia.
+   Só testável com uma sobressalente.
+
+4. **Firmware da placa.** Esta BIOS falha em gravar a variável UEFI `SBAT` em *todo* boot
+   (`Kernel-Boot Id=292`). É defeito real, mas não há utilitário de flash na interface — último
+   recurso.
 
 > **Não perca tempo com serviços de usuário.** O `WaitToKillServiceTimeout` desta máquina é de
 > 5 segundos. Um travamento de vários minutos não pode ser um serviço em modo usuário — é
-> driver, em modo kernel.
+> driver ou hardware, em modo kernel.
+
+> **Driver de vídeo: descartado aqui, mas verifique no seu caso.** Se os travamentos começaram
+> logo depois de uma atualização de driver, o rollback (*Gerenciador de Dispositivos →
+> Adaptadores de vídeo → Propriedades → Driver → Reverter Driver*) é um teste de um clique.
+> Cuidado com um falso positivo: **numa instalação recente do Windows todos os drivers têm a
+> mesma data**, então "o driver foi instalado pouco antes do problema" não significa nada. E ver
+> dois pacotes do mesmo driver no DriverStore é normal — o Windows retém a versão anterior de
+> propósito, para permitir o rollback.
+
+5. **Bugcheck `0x133` (DPC_WATCHDOG_VIOLATION).** Se aparecer, é uma DPC que não completou.
+   Precisa de WinDbg + `!analyze -v` sobre o dump para nomear o culpado — o minidump comum não
+   guarda a lista de módulos em formato utilizável, por isso o `-FullDump`.
 
 ### Tela preta de boot: "Seu dispositivo encontrou um problema" (SrtTrail.txt)
 
