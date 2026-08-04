@@ -263,9 +263,32 @@ dump de kernel.
 
 Suspeitos, em ordem, com o raciocínio:
 
-1. **Driver de vídeo AMD.** Verifique se há mais de um pacote Radeon instalado
-   (`pnputil /enum-drivers`, procure entradas `u0*.inf` duplicadas). Pacotes antigos que não
-   foram removidos são estado sujo. Correção: DDU em modo de segurança + instalação limpa.
+1. **Driver de vídeo AMD.** O sinal útil é **temporal**, não a quantidade de pacotes instalados:
+   compare a data de escrita do pacote no DriverStore com a data do primeiro travamento.
+
+   ```powershell
+   # Quando cada pacote Radeon foi instalado
+   Get-ChildItem 'C:\Windows\System32\DriverStore\FileRepository' -Directory |
+     Where-Object Name -match 'u0\d+\.inf' |
+     Select-Object Name, LastWriteTime
+
+   # Qual deles a GPU esta usando de fato
+   Get-CimInstance Win32_PnPSignedDriver |
+     Where-Object DeviceClass -eq 'DISPLAY' |
+     Select-Object DeviceName, DriverVersion, InfName
+   ```
+
+   Se o driver foi atualizado pouco antes de os travamentos começarem, **faça rollback** em
+   *Gerenciador de Dispositivos → Adaptadores de vídeo → Propriedades → Driver → Reverter Driver*.
+   Use a máquina alguns dias e rode `Check-VirtHealth.ps1 -History`: se os travamentos pararem,
+   está confirmado.
+
+   > **Ver dois pacotes Radeon no DriverStore é normal.** O Windows retém a versão anterior de
+   > propósito, justamente para permitir esse rollback. Duplicata **não** é sintoma de nada — e é
+   > o que torna o teste barato e reversível.
+
+   DDU em modo de segurança + instalação limpa só se o rollback estiver bloqueado (botão
+   *Reverter Driver* acinzentado) ou se o resultado for ambíguo.
 2. **Teardown do WSL2/Hyper-V.** Teste rodar `wsl --shutdown` antes de desligar. Se os
    travamentos sumirem, é isso.
 3. **Bugcheck `0x133` (DPC_WATCHDOG_VIOLATION).** Se aparecer, é driver não completando uma DPC.
