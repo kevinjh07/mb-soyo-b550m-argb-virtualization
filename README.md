@@ -28,7 +28,7 @@ Este guia foi validado neste conjunto. Coisas podem mudar em outras revisões de
 | CPU | AMD Ryzen 7 5700X (também validado com Ryzen 5 5600) |
 | AGESA | ComboAm4v2PI 1.2.0.Ca |
 | RAM | 2×16 GB DDR4 genérica (SPD sem fabricante/PN), base JEDEC 2667, XMP 3200 MHz @ 1.35V |
-| GPU | AMD RX 9060 XT (o guia também vale com NVIDIA — ver [suspeitos](#suspeitos-em-ordem)) |
+| GPU | AMD RX 9060 XT (o problema também ocorria com NVIDIA — ver [causa raiz](#travamento-de-desligamento-a-causa-raiz)) |
 | SO | Windows 11 Pro (25H2, build 26200.x) |
 
 ---
@@ -242,15 +242,24 @@ nenhum desligamento limpo produziu Event 44.
 
 ### Travamento de desligamento (a causa raiz)
 
-O gatilho de tudo. O Windows registra o pedido de desligamento (`Event 1074`) e nunca chega a
-`109` + `13` — fica pendurado alguns minutos até você cortar na força. O próximo boot vem com
-`Event 41` e, com frequência, `Event 44`.
-
-Para medir:
+O gatilho de tudo. Nesta máquina, **8 de 12 desligamentos não completaram**. Para medir:
 
 ```powershell
 .\scripts\Check-VirtHealth.ps1 -History
 ```
+
+Ele separa três modos de falha, que têm causas diferentes:
+
+| Resultado | O que aconteceu |
+|---|---|
+| `TRAVOU (não chegou a desligar)` | Pedido (`1074`) registrado, mas nunca chegou ao `Event 13` |
+| `TRAVOU no power-off final` | Chegou ao `Event 13`, mas o boot seguinte logou `Event 41` |
+| `QUEDA (sem pedido)` | Sem `1074` — bugcheck ou perda de energia |
+
+> **Chegar ao `Event 13` não significa desligamento limpo.** O `13` é registrado quando o SO
+> *começa* a desligar; o power-off final vem depois, e é lá que esta placa falha. Quem denuncia
+> é o `Event 41` do boot **seguinte**. Uma versão anterior deste script classificava esses casos
+> como limpos e subestimava o problema.
 
 Para investigar, ligue a instrumentação (exige Administrador):
 
@@ -273,55 +282,94 @@ placa-mãe e firmware, CPU, RAM, fonte, armazenamento, e o Hyper-V/WSL2 que voc�
 
 Esse raciocínio vale mais que qualquer log. Faça-o primeiro.
 
-#### Suspeitos, em ordem
+#### Causa identificada nesta máquina: o stack GPIO da AMD
 
-1. **Instabilidade de RAM com o hypervisor ligado.** O suspeito mais forte, e o teste é grátis.
+Dois bugchecks `0x133` (DPC_WATCHDOG_VIOLATION) foram capturados, e a pilha do dump de kernel
+mostra a cadeia:
 
-   Verifique o que a memória realmente é:
+```
+rsp+0x00020  ntoskrnl.exe+0xfc53c8   <- a rotina da DPC do bugcheck (param3)
+rsp+0x00558  amdgpio2.sys+0x93c0     <- driver GPIO da AMD
+rsp+0x00a40  msgpioclx.sys+0x13420   <- extensao de classe GPIO da Microsoft
+rsp+0x00a70  msgpioclx.sys+0x1287a
+rsp+0x00aa0  Wdf01000.sys+0x48ae6    <- framework KMDF
+```
 
-   ```powershell
-   Get-CimInstance Win32_PhysicalMemory |
-     Select-Object DeviceLocator, @{n='GB';e={$_.Capacity/1GB}},
-       Speed, ConfiguredClockSpeed, Manufacturer, PartNumber
-   ```
+Uma DPC do controlador GPIO não termina, o watchdog dispara, e o desligamento morre. O GPIO
+participa justamente do tratamento de eventos ACPI na transição para S5 — por isso falha no
+desligamento e não durante o uso.
 
-   `Speed` é a base JEDEC do SPD; `ConfiguredClockSpeed` é o que está rodando. Se o segundo é
-   maior, você está em overclock — o XMP é overclock. Sinais de alerta: `Manufacturer` como
-   `Unknown`, `PartNumber` vazio (SPD mal programado), ou módulos de 16 GB, que costumam ser
-   dual-rank e são bem mais exigentes para o controlador do AM4 do que 8 GB.
+Duas coisas sustentam a leitura:
 
-   **Teste:** desligue o XMP, deixe em JEDEC, use a máquina alguns dias e compare o placar do
-   `Check-VirtHealth.ps1 -History`. Se os travamentos zerarem, é a memória — e aí dá para
-   recuperar frequência com calma via [ProcODT](#ram-não-fecha-3200-volta-pra-2667-ou-não-boota-com-xmp).
+- O endereço do `param3` do bugcheck aparece em `rsp+0x20`, no topo da pilha. Confirma que é a
+  pilha certa, não sobra de frames antigos.
+- Os dois travamentos têm o **mesmo offset** `+0xFC53C8` dentro do ntoskrnl — só a base muda,
+  por KASLR. Mesmo caminho de código nas duas vezes.
 
+**Correção a testar:** o `amdgpio2` vem do pacote de chipset da AMD e costuma ter uma versão
+anterior guardada no DriverStore. Reverta em *Gerenciador de Dispositivos → Dispositivos de
+sistema → **AMD GPIO Controller** (`ACPI\AMDI0030`) → Propriedades → Driver → Reverter Driver*,
+use a máquina alguns dias e compare o placar do `-History`.
+
+```powershell
+# Versoes de GPIO instaladas e qual esta em uso
+Get-CimInstance Win32_PnPSignedDriver | Where-Object DeviceName -match 'GPIO' |
+  Select-Object DeviceName, DriverVersion, DriverDate, InfName
+Get-CimInstance Win32_SystemDriver | Where-Object Name -match 'gpio' |
+  Select-Object Name, State, PathName
+```
+
+> **Cuidado com um detalhe que engana:** pode haver cópias antigas de `amdgpio2.sys` em
+> `C:\Windows\System32\drivers\` que **não** são as carregadas. O serviço aponta para o
+> DriverStore — confira o `PathName` do serviço, não o arquivo em `System32\drivers`.
+
+#### Como achar o driver no dump
+
+Depois de `Enable-Diagnostics.ps1 -FullDump`, o próximo bugcheck gera `C:\Windows\MEMORY.DMP`.
+
+O caminho normal é o **WinDbg** (grátis na Microsoft Store): abra o dump e rode `!analyze -v`.
+Com símbolos ele nomeia a função, não só o módulo.
+
+Se o WinDbg não estiver disponível, dá para chegar ao módulo culpado lendo o dump direto. O
+essencial:
+
+- O cabeçalho traz `DirectoryTableBase` (`0x10`), `PsLoadedModuleList` (`0x20`), o código do
+  bugcheck (`0x38`) e os quatro parâmetros (`0x40`).
+- Dumps modernos usam o formato **bitmap**: em `0x2000` há a assinatura `SDMPDUMP`, e as páginas
+  presentes são indicadas por um bitmap de PFNs. O deslocamento de uma página no arquivo é a
+  posição ordinal do seu bit, não o endereço físico.
+- Com o `DirectoryTableBase` dá para traduzir endereços virtuais pelas tabelas de página de 4
+  níveis (tratando páginas grandes de 1 GB e 2 MB) e percorrer o `PsLoadedModuleList` para
+  mapear endereço → módulo.
+- Varrer a pilha do `CONTEXT` (offset `0x348` no cabeçalho; `Rsp` em `+0x98`) e resolver cada
+  valor contra a lista de módulos dá uma pilha aproximada, suficiente para atribuir o culpado.
+
+O sinal de que a pilha é a certa: o **`param3` do bugcheck aparece no topo dela**. Se não
+aparecer, você está olhando frames obsoletos e a atribuição não vale.
+
+#### Se não for o seu caso, na ordem
+
+1. **Teardown do WSL2/Hyper-V.** Teste `wsl --shutdown` antes de desligar.
+2. **Instabilidade de RAM com o hypervisor ligado.** Desligue o XMP, deixe em JEDEC e compare o
+   placar. `Speed` é a base JEDEC do SPD e `ConfiguredClockSpeed` é o que está rodando; se o
+   segundo é maior, você está em overclock.
    > Ausência de erros em **WHEA não inocenta a RAM**: memória não-ECC de consumo não reporta
-   > erro de bit por WHEA. Não conclua nada de um WHEA limpo.
-
-2. **Teardown do WSL2/Hyper-V.** O outro grande constante de software. Teste `wsl --shutdown`
-   antes de desligar. Faça isso **depois** do teste de RAM — os dois juntos se confundem.
-
-3. **Fonte.** Uma fonte degradada explicaria travamento justamente na transição de energia.
-   Só testável com uma sobressalente.
-
+   > erro de bit por esse caminho.
+3. **Fonte.** Explicaria travamento na transição de energia. Só testável com uma sobressalente.
 4. **Firmware da placa.** Esta BIOS falha em gravar a variável UEFI `SBAT` em *todo* boot
-   (`Kernel-Boot Id=292`). É defeito real, mas não há utilitário de flash na interface — último
-   recurso.
+   (`Kernel-Boot Id=292`) e não suporta **nenhum** estado de suspensão — nem S3. Uma interrupção
+   GPIO mal declarada nas tabelas ACPI seria a causa de fundo do item anterior, mas não há
+   utilitário de flash na interface.
 
 > **Não perca tempo com serviços de usuário.** O `WaitToKillServiceTimeout` desta máquina é de
 > 5 segundos. Um travamento de vários minutos não pode ser um serviço em modo usuário — é
 > driver ou hardware, em modo kernel.
 
 > **Driver de vídeo: descartado aqui, mas verifique no seu caso.** Se os travamentos começaram
-> logo depois de uma atualização de driver, o rollback (*Gerenciador de Dispositivos →
-> Adaptadores de vídeo → Propriedades → Driver → Reverter Driver*) é um teste de um clique.
-> Cuidado com um falso positivo: **numa instalação recente do Windows todos os drivers têm a
-> mesma data**, então "o driver foi instalado pouco antes do problema" não significa nada. E ver
-> dois pacotes do mesmo driver no DriverStore é normal — o Windows retém a versão anterior de
-> propósito, para permitir o rollback.
-
-5. **Bugcheck `0x133` (DPC_WATCHDOG_VIOLATION).** Se aparecer, é uma DPC que não completou.
-   Precisa de WinDbg + `!analyze -v` sobre o dump para nomear o culpado — o minidump comum não
-   guarda a lista de módulos em formato utilizável, por isso o `-FullDump`.
+> logo depois de uma atualização de driver, o rollback é um teste de um clique. Cuidado com um
+> falso positivo: **numa instalação recente do Windows todos os drivers têm a mesma data**, então
+> "o driver foi instalado pouco antes do problema" não significa nada. E ver dois pacotes do
+> mesmo driver no DriverStore é normal — o Windows retém a versão anterior de propósito.
 
 ### Tela preta de boot: "Seu dispositivo encontrou um problema" (SrtTrail.txt)
 

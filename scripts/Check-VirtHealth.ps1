@@ -208,40 +208,73 @@ Write-Host '  ============================================================' -For
 if ($History) {
     Write-Header 'Historico de desligamentos'
 
-    $ids = $EVT.ShutdownReq, $EVT.PowerTrans, $EVT.OsShutdown, $EVT.OsStart, $EVT.DirtyBoot
-    $all = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = $ids } -ErrorAction SilentlyContinue |
-             Sort-Object TimeCreated)
+    # O Provider importa: o Id 12 tambem e emitido por Wininit e pelo
+    # UserModePowerService, que nao sao boots. Filtrar so por Id conta boot
+    # a mais e desalinha o pareamento.
+    $all = @(
+        Get-WinEvent -FilterHashtable @{ LogName = 'System'
+            ProviderName = 'Microsoft-Windows-Kernel-General'; Id = $EVT.OsStart, $EVT.OsShutdown } -ErrorAction SilentlyContinue
+        Get-WinEvent -FilterHashtable @{ LogName = 'System'
+            ProviderName = 'Microsoft-Windows-Kernel-Power';   Id = $EVT.DirtyBoot } -ErrorAction SilentlyContinue
+        Get-WinEvent -FilterHashtable @{ LogName = 'System'
+            ProviderName = 'User32';                           Id = $EVT.ShutdownReq } -ErrorAction SilentlyContinue
+    ) | Sort-Object TimeCreated
 
     if (-not $all.Count) {
         Write-Host '  (sem eventos -- log insuficiente)' -ForegroundColor DarkGray
         return
     }
 
-    # Um desligamento so foi limpo se o pedido (1074) chegou ate 109 + 13.
-    $pending = $null
-    $rows    = @()
+    # Uma sessao vai de um boot ate o desligamento dela. Chegar ao Event 13
+    # NAO basta para chamar de limpo: o power-off final pode falhar depois
+    # disso, e quem denuncia e o Event 41 do boot SEGUINTE.
+    $sessions = @()
+    $cur      = $null
     foreach ($e in $all) {
-        switch ($e.Id) {
-            1074 { $pending = [pscustomobject]@{ Req = $e.TimeCreated; Clean = $false } }
-            13   { if ($pending) { $pending.Clean = $true } }
-            12   {
-                if ($pending) { $rows += $pending; $pending = $null }
+        if ($e.Id -eq $EVT.OsStart) {
+            if ($cur) { $sessions += $cur }
+            $cur = [pscustomobject]@{
+                Boot = $e.TimeCreated; Req = $null; Reached13 = $false; DirtyNext = $false
             }
+            continue
+        }
+        if (-not $cur) { continue }
+        switch ($e.Id) {
+            $EVT.ShutdownReq { $cur.Req       = $e.TimeCreated }
+            $EVT.OsShutdown  { $cur.Reached13 = $true }
+            # O 41 e logado no boot atual, mas descreve o desligamento anterior.
+            $EVT.DirtyBoot   { if ($sessions.Count) { $sessions[-1].DirtyNext = $true } }
         }
     }
-    if ($pending) { $rows += $pending }
+    if ($cur) { $sessions += $cur }
 
-    Write-Host '  Pedido de desligamento      Completou limpo?' -ForegroundColor DarkGray
-    foreach ($r in $rows) {
-        $txt = if ($r.Clean) { 'sim' } else { 'TRAVOU (corte forcado)' }
-        $col = if ($r.Clean) { 'Green' } else { 'Red' }
-        Write-Host ('  {0,-27} {1}' -f $r.Req.ToString('dd/MM/yyyy HH:mm:ss'), $txt) -ForegroundColor $col
+    # A ultima sessao e a que esta rodando agora: ainda nao desligou.
+    if ($sessions.Count -le 1) {
+        Write-Host '  (historico insuficiente -- so ha a sessao atual)' -ForegroundColor DarkGray
+        return
+    }
+    $sessions = @($sessions[0..($sessions.Count - 2)])
+
+    Write-Host '  Desligamento                Resultado' -ForegroundColor DarkGray
+    foreach ($s in $sessions) {
+        $verdict, $col =
+            if     (-not $s.Req -and $s.DirtyNext) { 'QUEDA (sem pedido de desligamento)', 'Red' }
+            elseif (-not $s.Req)                   { '(sem registro)',                     'DarkGray' }
+            elseif (-not $s.Reached13)             { 'TRAVOU (nao chegou a desligar)',     'Red' }
+            elseif ($s.DirtyNext)                  { 'TRAVOU no power-off final',          'Red' }
+            else                                   { 'limpo',                              'Green' }
+
+        $when = if ($s.Req) { $s.Req } else { $s.Boot }
+        Write-Host ('  {0,-27} {1}' -f $when.ToString('dd/MM/yyyy HH:mm:ss'), $verdict) -ForegroundColor $col
     }
 
-    $hung = @($rows | Where-Object { -not $_.Clean }).Count
+    $bad = @($sessions | Where-Object {
+        ($_.Req -and (-not $_.Reached13 -or $_.DirtyNext)) -or (-not $_.Req -and $_.DirtyNext)
+    }).Count
+
     Write-Host ''
-    Write-Host "  $hung de $($rows.Count) desligamentos travaram." -ForegroundColor $(if ($hung) { 'Yellow' } else { 'Green' })
-    if ($hung) {
+    Write-Host "  $bad de $($sessions.Count) desligamentos nao completaram." -ForegroundColor $(if ($bad) { 'Yellow' } else { 'Green' })
+    if ($bad) {
         Write-Host '  Essa e a causa raiz. Ver secao "Travamento de desligamento" no README.' -ForegroundColor DarkGray
     }
 }
