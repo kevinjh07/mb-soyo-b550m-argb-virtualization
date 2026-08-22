@@ -28,14 +28,15 @@ Este guia foi validado neste conjunto. Coisas podem mudar em outras revisões de
 | CPU | AMD Ryzen 7 5700X (também validado com Ryzen 5 5600) |
 | AGESA | ComboAm4v2PI 1.2.0.Ca |
 | RAM | 2×16 GB DDR4 genérica (SPD sem fabricante/PN), base JEDEC 2667, XMP 3200 MHz @ 1.35V |
-| GPU | AMD RX 9060 XT (o problema também ocorria com NVIDIA — ver [causa raiz](#travamento-de-desligamento-a-causa-raiz)) |
+| GPU | AMD RX 9060 XT (o problema também ocorria com NVIDIA — ver [causa raiz](#travamento-de-desligamento-a-causa-raiz-do-problema-2)) |
 | SO | Windows 11 Pro (25H2, build 26200.x) |
 
 ---
 
-## São dois problemas diferentes
+## São três problemas diferentes
 
-Este é o ponto que custou mais tempo para entender. Não confunda os dois:
+Este é o ponto que custou mais tempo para entender. Não confunda um com o outro — as causas e
+os tratamentos são diferentes:
 
 **Problema 1 — configuração inicial.** Nesta placa o **NX Mode vem DESABILITADO de fábrica**.
 Sem ele o hypervisor não sobe e o Docker falha com *"Virtualization support not detected"*,
@@ -46,6 +47,14 @@ boot. Resolve-se uma vez, na ordem certa — é a seção [Setup do zero](#setup
 periodicamente. **A causa não é o VBS ressuscitando, e quase nunca exige mexer na BIOS.**
 É consequência de um desligamento que trava e é cortado na força. Ver
 [Troubleshooting](#troubleshooting).
+
+**Problema 3 — congelamento com o PC ocioso.** A máquina trava de tela preta enquanto está
+bloqueada (Win+L) e sem uso, e só volta com corte de energia. **Não é o Problema 2**: aqui não
+existe pedido de desligamento nenhum, a máquina morre em uso. Ver
+[Congelamento com o PC ocioso](#congelamento-com-o-pc-ocioso-tela-preta).
+
+> **Como saber qual é o seu:** rode `Check-VirtHealth.ps1 -History`. O placar separa
+> `travados no desligamento` (Problema 2) de `quedas em uso` (Problema 3).
 
 ---
 
@@ -69,7 +78,8 @@ Ele termina com um veredito de três estados:
 O critério que separa `[AÇÃO]` de `[BIOS]` é a frequência da RAM. Se o XMP ainda está em 3200,
 a BIOS não voltou aos defaults, o NX continua *Enabled* lá, e entrar na BIOS não vai consertar nada.
 
-Use `-History` para ver quantos desligamentos travaram — é assim que se acompanha a causa raiz:
+Use `-History` para ver como cada sessão terminou. O placar separa `travados no desligamento`
+(Problema 2) de `quedas em uso` (Problema 3) — é assim que se sabe qual dos dois você tem:
 
 ```powershell
 .\scripts\Check-VirtHealth.ps1 -History
@@ -235,26 +245,44 @@ Consequência prática: **reaplicar `reg add` + `bcdedit` + `powercfg` não cons
 esses valores nunca mudaram. Era placebo. O que resolvia era o ciclo de energia embutido no
 ritual (o toggle NX off → boot → NX on força dois POSTs completos).
 
-A correlação foi 100% consistente: todo Event 44 veio depois de um desligamento travado, e
-nenhum desligamento limpo produziu Event 44.
+~~A correlação foi 100% consistente: todo Event 44 veio depois de um desligamento travado, e
+nenhum desligamento limpo produziu Event 44.~~
+
+> **Correção (22/08/2026): essa correlação não se sustentou.** Com mais dados ela se inverteu.
+> Nos boots de 17, 18, 19, 20 e 21/08 o `Event 44` apareceu — e **todos os cinco vieram depois
+> de desligamentos limpos**, confirmados pelo `-History`. Nos três boots de 22/08 não houve
+> `Event 44` nenhum, sendo que dois deles vieram de queda em uso.
+>
+> O que continua valendo, e é o que importa na prática, é o resto do bloco acima: `bcdedit`,
+> VBS e XMP permanecem intactos, então **reaplicá-los não conserta nada** e o ciclo de energia
+> é o que resolve. O que caiu foi só a explicação de *por que* o `Event 44` aparece — segue em
+> aberto.
 
 </details>
 
-### Travamento de desligamento (a causa raiz)
+### Travamento de desligamento (a causa raiz do Problema 2)
 
-O gatilho de tudo. Nesta máquina, **8 de 12 desligamentos não completaram**. Para medir:
+Nesta máquina, **14 de 35 desligamentos travaram**. Para medir:
 
 ```powershell
 .\scripts\Check-VirtHealth.ps1 -History
 ```
 
-Ele separa três modos de falha, que têm causas diferentes:
+Ele separa os modos de falha, que têm causas diferentes:
 
-| Resultado | O que aconteceu |
-|---|---|
-| `TRAVOU (não chegou a desligar)` | Pedido (`1074`) registrado, mas nunca chegou ao `Event 13` |
-| `TRAVOU no power-off final` | Chegou ao `Event 13`, mas o boot seguinte logou `Event 41` |
-| `QUEDA (sem pedido)` | Sem `1074` — bugcheck ou perda de energia |
+| Resultado | O que aconteceu | Problema |
+|---|---|---|
+| `TRAVOU (não chegou a desligar)` | Pedido (`1074`) registrado, mas nunca chegou ao `Event 13` | 2 |
+| `TRAVOU no power-off final` | Chegou ao `Event 13`, mas o boot seguinte logou `Event 41` | 2 |
+| `QUEDA em uso (sem pedido de desligamento)` | Sem `1074` — ninguém mandou desligar | 3 |
+
+A hora marcada com `~` no placar é **inferida** do último evento do log, não registrada: uma
+queda em uso não deixa pedido de desligamento para datar o fim. A coluna `Ativa` diz há quanto
+tempo a sessão estava de pé — é o que denuncia queda com a máquina parada.
+
+> **Nesta máquina os travamentos de desligamento pararam em 16/08/2026.** De 16 a 21/08 foram
+> seis desligamentos limpos seguidos, logo após a instalação do **KB5121003** (16/08). Não há
+> prova de causalidade — só a coincidência de datas. O que apareceu no lugar foi o Problema 3.
 
 > **Chegar ao `Event 13` não significa desligamento limpo.** O `13` é registrado quando o SO
 > *começa* a desligar; o power-off final vem depois, e é lá que esta placa falha. Quem denuncia
@@ -269,7 +297,9 @@ Para investigar, ligue a instrumentação (exige Administrador):
 
 Isso liga o `VerboseStatus` (a tela de desligamento passa a dizer **qual** componente está
 segurando, em vez de só "Desligando..."), aumenta a retenção dos logs e muda o despejo para
-dump de kernel.
+dump de kernel — com arquivo de despejo dedicado, porque só mudar o `CrashDumpEnabled` não
+basta se o pagefile for pequeno demais (ver
+[instrumentar](#testes-do-mais-barato-ao-mais-caro)).
 
 #### Primeiro, elimine metade do espaço de busca
 
@@ -371,6 +401,145 @@ aparecer, você está olhando frames obsoletos e a atribuição não vale.
 > "o driver foi instalado pouco antes do problema" não significa nada. E ver dois pacotes do
 > mesmo driver no DriverStore é normal — o Windows retém a versão anterior de propósito.
 
+### Congelamento com o PC ocioso (tela preta)
+
+Sintoma: você bloqueia a tela (Win+L), sai, e ao voltar a máquina está congelada com tela preta.
+Não responde a nada e só volta cortando a energia. O boot seguinte frequentemente também falha —
+aí vale o [ciclo de energia](#o-ciclo-de-energia).
+
+**Não confunda com o [travamento de desligamento](#travamento-de-desligamento-a-causa-raiz-do-problema-2).**
+A diferença é objetiva e está no log:
+
+| | Travamento de desligamento | Congelamento com o PC ocioso |
+|---|---|---|
+| `1074` (pedido de desligamento) | presente | **ausente** |
+| `Event 13` (SO desligando) | presente ou não | **ausente** |
+| Como o `-History` classifica | `TRAVOU ...` | `QUEDA em uso` |
+
+Se não há `1074`, ninguém mandou desligar: a máquina morreu em uso. Todo o roteiro do Problema 2
+(dump de desligamento, `VerboseStatus`, teardown do WSL2) não se aplica aqui.
+
+#### O que os logs dizem
+
+Os dois congelamentos de 22/08/2026 nesta máquina:
+
+| | Congelamento 1 | Congelamento 2 |
+|---|---|---|
+| Último evento antes de morrer | 13:10:24 | 14:50:54 |
+| Sinal de agonia | — | `7011` WerSvc: timeout de 30 s às 14:52:37 e 14:53:07 |
+| Religou em | 14:07:33 | 15:03:27 |
+| `Kernel-Power 41` no boot | sim | sim |
+
+**Não houve bugcheck.** O `Event 41` traz `BugcheckCode=0`, `PowerButtonTimestamp=0`,
+`SleepInProgress=0`. Sem BSOD, sem dump, sem nada em `C:\Windows\LiveKernelReports`. O kernel
+nem chegou na rotina de crash — é congelamento total, e não crash de driver como os `0x133`
+de 03 e 07/08.
+
+Para conferir isso no seu caso:
+
+```powershell
+Get-WinEvent -FilterHashtable @{LogName='System'; Id=41} -MaxEvents 5 | ForEach-Object {
+  $x = [xml]$_.ToXml(); $h = @{}
+  $x.Event.EventData.Data | ForEach-Object { $h[$_.Name] = $_.'#text' }
+  [pscustomobject]@{ Quando = $_.TimeCreated; Bugcheck = $h['BugcheckCode']
+                     PowerBtn = $h['PowerButtonTimestamp']; Sleep = $h['SleepInProgress'] }
+} | Format-Table -AutoSize
+```
+
+> **`Bugcheck=0` é informação, não ausência de informação.** Quer dizer que o congelamento foi
+> duro o bastante para o próprio caminho de crash não rodar. Isso já exclui a família inteira de
+> falhas que produzem BSOD — e portanto exclui procurar dump, que não vai existir.
+
+#### O que já está descartado
+
+- **Não é suspensão.** Esta placa não suporta **nenhum** estado de baixo consumo. O
+  `powercfg /a` responde S1, S2, S3, hibernação e S0-idle todos com *"o firmware do sistema não
+  oferece suporte"*. A máquina não tem como suspender, então não pode travar suspendendo.
+- **Não é erro de hardware reportado.** Zero eventos WHEA, zero erros de storage, ambos os SSDs
+  em `Healthy`.
+- **Não é um aplicativo.** Nada no log de Aplicativo nas horas em volta. E o `WaitToKillServiceTimeout`
+  de 5 s já descarta serviço em modo usuário, como no Problema 2.
+
+#### A hipótese principal: a transição de energia do monitor
+
+Como não há suspensão possível e o plano de energia é o "Desempenho Máximo" (disco nunca
+desliga, ASPM desligado na tomada), sobra **uma única** transição de energia com o PC bloqueado
+e ocioso: **o monitor desligando** — `VIDEOIDLE = 900 s`, 15 minutos. Isso encaixa com o
+sintoma de travar depois de ~30 minutos bloqueado.
+
+Confira o que o seu plano faz no ocioso:
+
+```powershell
+powercfg /a
+powercfg /q SCHEME_CURRENT SUB_VIDEO
+powercfg /q SCHEME_CURRENT SUB_DISK
+powercfg /q SCHEME_CURRENT SUB_PCIEXPRESS
+```
+
+> **Ressalva honesta:** um congelamento duro não deixa rastro, então isto é hipótese, não
+> conclusão. O `Kernel-Power 566` que aparece pouco antes dos dois travamentos é evento
+> rotineiro (4 a 28 por dia nesta máquina) — ele é só a última coisa logada porque a máquina
+> estava ociosa, e **não prova causalidade**. O que é sólido: morreu ociosa e bloqueada, sem
+> bugcheck e sem pedido de desligamento.
+
+#### Testes, do mais barato ao mais caro
+
+**1. Eliminar a transição de display.** Um comando, reversível, e decide a hipótese acima:
+
+```powershell
+powercfg /setacvalueindex SCHEME_CURRENT SUB_VIDEO VIDEOIDLE 0
+powercfg /setactive SCHEME_CURRENT
+```
+
+Desligue o monitor pelo botão dele ao sair. Use a máquina uma semana com a mesma rotina e
+compare o placar do `-History`. Para reverter, troque `0` por `900`.
+
+**2. Reverter o driver GPIO da AMD.** Vale mesmo tendo sido levantado para o Problema 2: o
+GPIO participa do tratamento de eventos ACPI, que é exatamente o que uma transição de energia
+de display exercita. Ver [o stack GPIO](#causa-identificada-nesta-máquina-o-stack-gpio-da-amd).
+
+```powershell
+Get-CimInstance Win32_PnPEntity | Where-Object Name -match 'GPIO' | ForEach-Object {
+  $d = Get-CimInstance Win32_PnPSignedDriver | Where-Object DeviceID -eq $_.PnPDeviceID
+  [pscustomobject]@{ HWID = $_.PNPDeviceID; Versao = $d.DriverVersion; Data = $d.DriverDate }
+}
+```
+
+**3. Instrumentar antes do próximo travamento.** Um congelamento que não gera bugcheck não
+deixa nada para analisar. O instrumento certo é o `CrashOnCtrlScroll`: com ele ligado, **Ctrl
+direito + ScrollLock duas vezes** força um bugcheck com dump durante o travamento — o que
+nomearia o driver culpado. Depende do teclado ainda responder, o que num congelamento duro pode
+não acontecer, mas é barato tentar.
+
+```powershell
+.\scripts\Enable-Diagnostics.ps1 -FullDump -CrashKey
+```
+
+O `-CrashKey` liga o `CrashOnCtrlScroll`; o `-FullDump` garante que o bugcheck forçado gere
+arquivo. Reinicie para valer. Reverte com `-Revert`.
+
+> **Por que os dois juntos.** Nesta máquina o `CrashDumpEnabled` já era `7` (automático), mas
+> com **pagefile de 4864 MB para 32 GB de RAM** — daí o `volmgr Event 46` *"Falha na
+> inicialização do despejo de memória"* nos boots. O despejo estava configurado e mesmo assim
+> não sairia. O `-FullDump` agora cria um arquivo de despejo dedicado, que contorna o pagefile.
+
+Para conferir como está o seu:
+
+```powershell
+Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl' |
+  Select-Object CrashDumpEnabled, DumpFile, DedicatedDumpFile, DumpFileSize
+Get-CimInstance Win32_PageFileUsage | Select-Object Name, AllocatedBaseSize
+```
+
+**4. O SSD de boot.** Nesta máquina é um `HS-SSD-FUTURE Lite 1024G`, NVMe econômico sem DRAM.
+Drive barato que cai em estado de baixo consumo no ocioso e não volta é causa clássica de
+congelamento sem bugcheck que só sai com corte de energia. Fica por último porque os testes
+1 e 2 são muito mais baratos, não porque é improvável.
+
+```powershell
+Get-Partition -DriveLetter C | Get-Disk | Select-Object FriendlyName, FirmwareVersion, BusType
+```
+
 ### Tela preta de boot: "Seu dispositivo encontrou um problema" (SrtTrail.txt)
 
 Esse é o cenário do **setup inicial**: VBS ativo colidindo com o NX recém-ligado. Se aparecer
@@ -467,6 +636,11 @@ exigentes, considere migrá-las para o próprio Hyper-V, onde rodam nativas.
   O Windows tenta escrever a variável SBAT na NVRAM e a placa recusa. É evidência independente de
   que o tratamento de variáveis UEFI aqui é frágil — e combina com a placa reportar NX errado
   depois de um corte de energia sujo.
+- **A placa não suporta nenhum estado de baixo consumo.** O `powercfg /a` recusa S1, S2, S3,
+  hibernação e S0-idle, todos com *"o firmware do sistema não oferece suporte"*. Consequências
+  práticas: não adianta procurar bug de suspensão, e a única transição de energia que sobra com
+  o PC ocioso é o monitor desligando — ver
+  [Congelamento com o PC ocioso](#congelamento-com-o-pc-ocioso-tela-preta).
 - **O NX quebrando após troca de CPU** é esperado: a troca reseta a BIOS aos defaults. Esse caso
   é real e o script vai acusar `[BIOS]` (porque o XMP cai junto). É diferente da quebra
   recorrente do dia a dia.
@@ -479,8 +653,8 @@ exigentes, considere migrá-las para o próprio Hyper-V, onde rodam nativas.
 
 | Script | Altera o sistema? | Para quê |
 |---|---|---|
-| [`Check-VirtHealth.ps1`](scripts/Check-VirtHealth.ps1) | Não | Diagnóstico. Diz se é caso de ciclo de energia ou de BIOS |
-| [`Enable-Diagnostics.ps1`](scripts/Enable-Diagnostics.ps1) | **Sim** (reversível com `-Revert`) | Liga `VerboseStatus`, retenção de log e dump de kernel |
+| [`Check-VirtHealth.ps1`](scripts/Check-VirtHealth.ps1) | Não | Diagnóstico. Diz se é caso de ciclo de energia ou de BIOS; com `-History`, separa desligamento travado de queda em uso |
+| [`Enable-Diagnostics.ps1`](scripts/Enable-Diagnostics.ps1) | **Sim** (reversível com `-Revert`) | Liga `VerboseStatus`, retenção de log e, com `-FullDump`, dump de kernel com arquivo dedicado; com `-CrashKey`, o `CrashOnCtrlScroll` |
 
 Ambos são escritos para Windows PowerShell 5.1 e detectam eventos por **ID + Provider**, nunca
 por texto de mensagem — este Windows está em pt-BR e casar por string quebraria em outra

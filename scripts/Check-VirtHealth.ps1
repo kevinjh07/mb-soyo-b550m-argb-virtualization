@@ -18,8 +18,12 @@
     Frequencia de RAM esperada quando o XMP esta ativo. Default 3200.
 
 .PARAMETER History
-    Mostra a correlacao entre desligamentos e boots (util para confirmar se os
-    travamentos de desligamento continuam acontecendo).
+    Mostra o fim de cada sessao e separa os dois modos de falha no placar:
+    desligamento que travou e queda em uso (a maquina morreu sem ninguem
+    mandar desligar). Sao problemas diferentes -- ver o README.
+
+    A hora marcada com ~ e inferida do ultimo evento do log, nao registrada:
+    uma queda em uso nao deixa pedido de desligamento para datar o fim.
 
 .EXAMPLE
     .\Check-VirtHealth.ps1
@@ -97,6 +101,24 @@ $evVsm     = Get-EventsSinceBoot -Id $EVT.VsmPhase0  -Provider 'Microsoft-Window
 $evDirty   = Get-EventsSinceBoot -Id $EVT.DirtyBoot  -Provider 'Microsoft-Windows-Kernel-Power'
 $evHvLoad  = Get-EventsSinceBoot -Id $EVT.HvLoadFail -LogName 'Microsoft-Windows-Kernel-Boot/Operational'
 
+# O Event 41 diz que a sessao anterior nao terminou limpa, mas nao diz COMO.
+# Sem um pedido de desligamento (1074) na sessao anterior, ninguem mandou
+# desligar: a maquina caiu em uso. Sao dois problemas diferentes, com causas e
+# tratamentos diferentes, e o 41 sozinho nao os separa.
+$prevWasCrash = $null
+if ($evDirty.Count) {
+    $boots = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'
+        ProviderName = 'Microsoft-Windows-Kernel-General'
+        Id           = $EVT.OsStart } -MaxEvents 2 -ErrorAction SilentlyContinue)
+    if ($boots.Count -eq 2) {
+        $prevReq = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'
+            ProviderName = 'User32'; Id = $EVT.ShutdownReq
+            StartTime    = $boots[1].TimeCreated
+            EndTime      = $boots[0].TimeCreated } -ErrorAction SilentlyContinue)
+        $prevWasCrash = ($prevReq.Count -eq 0)
+    }
+}
+
 $ram        = @(Get-CimInstance Win32_PhysicalMemory)
 $ramMhz     = ($ram | Measure-Object -Property ConfiguredClockSpeed -Minimum).Minimum
 $ramOk      = $ramMhz -ge ($ExpectedRamMhz - 50)
@@ -164,7 +186,12 @@ Write-Check 'Hipervisor nao carregou (158)' `
     $(if ($evHvLoad.Count) { "$($evHvLoad.Count)x" } elseif ($script:IsAdmin) { 'nenhum' } else { 'n/d (precisa admin)' }) `
     $(if ($evHvLoad.Count) { 'Bad' } elseif ($script:IsAdmin) { 'Good' } else { 'Info' })
 Write-Check 'VSM falhou na fase 0 (124)'    $(if ($evVsm.Count)    { "$($evVsm.Count)x" }    else { 'nenhum' }) $(if ($evVsm.Count)    { 'Warn' } else { 'Good' })
-Write-Check 'Desligamento anterior travou (41)' $(if ($evDirty.Count) { 'sim' } else { 'nao' }) $(if ($evDirty.Count) { 'Warn' } else { 'Good' })
+$prevEnd =
+    if     (-not $evDirty.Count)      { 'nao' }
+    elseif ($prevWasCrash -eq $true)  { 'QUEDA em uso (sem pedido)' }
+    elseif ($prevWasCrash -eq $false) { 'travou no desligamento' }
+    else                              { 'sim (tipo indeterminado)' }
+Write-Check 'Sessao anterior terminou mal (41)' $prevEnd $(if ($evDirty.Count) { 'Warn' } else { 'Good' })
 
 # ------------------------------------------------------------- veredito ----
 
@@ -206,7 +233,7 @@ Write-Host '  ============================================================' -For
 # -------------------------------------------------------------- historico --
 
 if ($History) {
-    Write-Header 'Historico de desligamentos'
+    Write-Header 'Historico de sessoes'
 
     # O Provider importa: o Id 12 tambem e emitido por Wininit e pelo
     # UserModePowerService, que nao sao boots. Filtrar so por Id conta boot
@@ -232,9 +259,14 @@ if ($History) {
     $cur      = $null
     foreach ($e in $all) {
         if ($e.Id -eq $EVT.OsStart) {
-            if ($cur) { $sessions += $cur }
+            # O boot novo fecha a sessao anterior: e a unica hora conhecida em
+            # que ela ja tinha acabado, e serve de limite para procurar o
+            # ultimo registro dela.
+            if ($cur) { $cur.End = $e.TimeCreated; $sessions += $cur }
             $cur = [pscustomobject]@{
-                Boot = $e.TimeCreated; Req = $null; Reached13 = $false; DirtyNext = $false
+                Boot = $e.TimeCreated; End  = $null; Req       = $null
+                Last = $null;          Dead = $false
+                Reached13 = $false;    DirtyNext = $false
             }
             continue
         }
@@ -255,26 +287,66 @@ if ($History) {
     }
     $sessions = @($sessions[0..($sessions.Count - 2)])
 
-    Write-Host '  Desligamento                Resultado' -ForegroundColor DarkGray
+    # Uma queda em uso nao deixa 1074 para datar o fim. O ultimo registro do
+    # log antes do boot seguinte e a melhor aproximacao da hora da morte --
+    # e mostra se a maquina morreu em uso ou parada, que e o que interessa.
     foreach ($s in $sessions) {
-        $verdict, $col =
-            if     (-not $s.Req -and $s.DirtyNext) { 'QUEDA (sem pedido de desligamento)', 'Red' }
-            elseif (-not $s.Req)                   { '(sem registro)',                     'DarkGray' }
-            elseif (-not $s.Reached13)             { 'TRAVOU (nao chegou a desligar)',     'Red' }
-            elseif ($s.DirtyNext)                  { 'TRAVOU no power-off final',          'Red' }
-            else                                   { 'limpo',                              'Green' }
-
-        $when = if ($s.Req) { $s.Req } else { $s.Boot }
-        Write-Host ('  {0,-27} {1}' -f $when.ToString('dd/MM/yyyy HH:mm:ss'), $verdict) -ForegroundColor $col
+        $s.Dead = (-not $s.Req -and $s.DirtyNext)
+        if ($s.Dead -and $s.End) {
+            $s.Last = (Get-WinEvent -FilterHashtable @{ LogName = 'System'
+                EndTime = $s.End.AddSeconds(-5) } -MaxEvents 1 -ErrorAction SilentlyContinue).TimeCreated
+        }
     }
 
-    $bad = @($sessions | Where-Object {
-        ($_.Req -and (-not $_.Reached13 -or $_.DirtyNext)) -or (-not $_.Req -and $_.DirtyNext)
-    }).Count
+    Write-Host ('   {0,-16}  {1,6}  {2}' -f 'Fim da sessao', 'Ativa', 'Resultado') -ForegroundColor DarkGray
+    foreach ($s in $sessions) {
+        $verdict, $col =
+            if     ($s.Dead)           { 'QUEDA em uso (sem pedido de desligamento)', 'Red' }
+            elseif (-not $s.Req)       { '(sem registro)',                            'DarkGray' }
+            elseif (-not $s.Reached13) { 'TRAVOU (nao chegou a desligar)',             'Red' }
+            elseif ($s.DirtyNext)      { 'TRAVOU no power-off final',                  'Red' }
+            else                       { 'limpo',                                      'Green' }
+
+        # O ~ avisa que a hora e inferida do ultimo evento, nao registrada.
+        $when, $mark = if     ($s.Req)  { $s.Req,  ' ' }
+                       elseif ($s.Last) { $s.Last, '~' }
+                       else             { $s.Boot, '?' }
+
+        $up = if ($when -gt $s.Boot) {
+            '{0,5:0.0}h' -f (New-TimeSpan -Start $s.Boot -End $when).TotalHours
+        } else { '     -' }
+
+        Write-Host ('  {0}{1}  {2}  {3}' -f
+            $mark, $when.ToString('dd/MM/yyyy HH:mm'), $up, $verdict) -ForegroundColor $col
+    }
+
+    # Os dois modos de falha tem causas diferentes -- somar tudo num numero so
+    # esconde justamente a informacao util, que e qual deles esta acontecendo
+    # agora. Ver os "Dois problemas diferentes" no README.
+    $hung  = @($sessions | Where-Object { $_.Req -and (-not $_.Reached13 -or $_.DirtyNext) }).Count
+    $crash = @($sessions | Where-Object { $_.Dead }).Count
+    $clean = @($sessions | Where-Object { $_.Req -and $_.Reached13 -and -not $_.DirtyNext }).Count
 
     Write-Host ''
-    Write-Host "  $bad de $($sessions.Count) desligamentos nao completaram." -ForegroundColor $(if ($bad) { 'Yellow' } else { 'Green' })
-    if ($bad) {
-        Write-Host '  Essa e a causa raiz. Ver secao "Travamento de desligamento" no README.' -ForegroundColor DarkGray
+    Write-Host ('  {0,3}  limpos' -f $clean) -ForegroundColor $(if ($clean) { 'Green' } else { 'DarkGray' })
+    Write-Host ('  {0,3}  travados no desligamento' -f $hung)  -ForegroundColor $(if ($hung)  { 'Yellow' } else { 'DarkGray' })
+    Write-Host ('  {0,3}  quedas em uso' -f $crash)            -ForegroundColor $(if ($crash) { 'Red' }    else { 'DarkGray' })
+    Write-Host ("       de $($sessions.Count) sessoes") -ForegroundColor DarkGray
+
+    # O total acumula meses e esconde mudancas recentes: foi olhando so as
+    # ultimas sessoes que ficou visivel que os travamentos de desligamento
+    # pararam e as quedas em uso comecaram.
+    $n = [Math]::Min(10, $sessions.Count)
+    $recent = @($sessions[($sessions.Count - $n)..($sessions.Count - 1)])
+    $rHung  = @($recent | Where-Object { $_.Req -and (-not $_.Reached13 -or $_.DirtyNext) }).Count
+    $rCrash = @($recent | Where-Object { $_.Dead }).Count
+    Write-Host ''
+    Write-Host ("  Ultimas $n sessoes: $($n - $rHung - $rCrash) limpas, $rHung travadas, $rCrash quedas em uso") -ForegroundColor White
+
+    if ($hung) {
+        Write-Host '  Travamento de desligamento -> secao "Travamento de desligamento" no README.' -ForegroundColor DarkGray
+    }
+    if ($crash) {
+        Write-Host '  Queda em uso -> secao "Congelamento com o PC ocioso" no README.' -ForegroundColor DarkGray
     }
 }
