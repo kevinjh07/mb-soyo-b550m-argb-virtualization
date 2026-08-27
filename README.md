@@ -341,7 +341,7 @@ Para investigar, ligue a instrumentação (exige Administrador):
 .\scripts\Enable-Diagnostics.ps1 -FullDump
 ```
 
-Isso liga o `VerboseStatus` (a tela de desligamento passa a dizer **qual** componente está
+Isso liga o `verbosestatus` (a tela de desligamento passa a dizer **qual** componente está
 segurando, em vez de só "Desligando..."), aumenta a retenção dos logs e muda o despejo para
 dump de kernel — com arquivo de despejo dedicado, porque só mudar o `CrashDumpEnabled` não
 basta se o pagefile for pequeno demais (ver
@@ -955,14 +955,20 @@ máquina (`ACPI\AMDI0030` segue em `amdgpio2` 2.2.0.137). Ver
 `ComboAm4v2PI 1.2.0.Ca`, e não há utilitário de flash na interface. Fabricante pequeno: pode
 simplesmente não existir versão mais nova. Fica por último pelo risco, não pela probabilidade.
 
-> **Antes de qualquer um desses, ligue a instrumentação.** Nesta máquina o
-> `Enable-Diagnostics.ps1` nunca chegou a ser executado — `VerboseStatus`, `CrashOnCtrlScroll` e
-> `DedicatedDumpFile` estão todos vazios, e o pagefile continua em 4864 MB, com o `volmgr Event
-> 46` disparando a cada boot. Três dos quatro travamentos recentes não deixaram nada por causa
-> disso.
+> **Antes de qualquer um desses, ligue a instrumentação.** Sem ela o travamento não deixa nada
+> para analisar — foi o que aconteceu com três dos quatro travamentos de 24 a 26/08.
 >
 > ```powershell
 > .\scripts\Enable-Diagnostics.ps1 -FullDump -CrashKey
+> ```
+>
+> Confira que pegou de verdade, porque parte disso só vale no próximo boot:
+>
+> ```powershell
+> (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System').verbosestatus
+> Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl' |
+>   Select-Object CrashDumpEnabled, DedicatedDumpFile, DumpFileSize
+> (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\kbdhid\Parameters').CrashOnCtrlScroll
 > ```
 
 ---

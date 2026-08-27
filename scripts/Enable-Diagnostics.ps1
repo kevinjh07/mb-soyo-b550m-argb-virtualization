@@ -82,6 +82,13 @@ if (-not $isAdmin) {
 $CONTROL = 'HKLM:\SYSTEM\CurrentControlSet\Control'
 $CRASH   = 'HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl'
 
+# O VerboseStatus e lido daqui, e so daqui. Uma versao anterior deste script
+# gravava em $CONTROL, que o Windows nao le para esse fim: o valor entrava sem
+# erro nenhum e o recurso continuava desligado. $CONTROL_LEGACY existe so para
+# o -Revert limpar quem rodou aquela versao.
+$POLICY         = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+$CONTROL_LEGACY = $CONTROL
+
 # Nome do log -> tamanho alvo em bytes
 $LOGS = [ordered]@{
     'System'                                                 = 64MB
@@ -186,8 +193,9 @@ if ($Revert) {
 
     # Set-/Remove-ItemProperty ja suportam -WhatIf: o parametro se propaga
     # sozinho a partir do CmdletBinding, sem guard manual.
-    Remove-ItemProperty -Path $CONTROL -Name VerboseStatus -ErrorAction SilentlyContinue
-    Write-Applied 'VerboseStatus removido'
+    Remove-ItemProperty -Path $POLICY         -Name verbosestatus -ErrorAction SilentlyContinue
+    Remove-ItemProperty -Path $CONTROL_LEGACY -Name VerboseStatus -ErrorAction SilentlyContinue
+    Write-Applied 'verbosestatus removido (inclusive a chave errada da versao anterior)'
 
     Set-LogSize -Name 'System' -Bytes $DEFAULTS.SystemLog
     Set-LogSize -Name 'Microsoft-Windows-Diagnostics-Performance/Operational' -Bytes $DEFAULTS.SmallLog
@@ -230,9 +238,11 @@ if ($Revert) {
 Write-Host '  Habilitando instrumentacao' -ForegroundColor Cyan
 Write-Host '  --------------------------' -ForegroundColor DarkGray
 
-# 1. VerboseStatus: mostra qual servico/componente esta segurando o desligamento
-Set-ItemProperty -Path $CONTROL -Name VerboseStatus -Value 1 -Type DWord
-Write-Applied 'VerboseStatus = 1  (mensagens detalhadas no desligamento)'
+# 1. VerboseStatus: mostra qual servico/componente esta segurando o desligamento.
+# O DisableStatusMessages, se presente, vence o VerboseStatus -- entao sai fora.
+Set-ItemProperty -Path $POLICY -Name verbosestatus -Value 1 -Type DWord
+Remove-ItemProperty -Path $POLICY -Name DisableStatusMessages -ErrorAction SilentlyContinue
+Write-Applied 'verbosestatus = 1  (mensagens detalhadas no desligamento)'
 
 # 2. Retencao de log
 Write-Host ''
