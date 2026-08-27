@@ -33,7 +33,7 @@ Este guia foi validado neste conjunto. Coisas podem mudar em outras revisões de
 
 ---
 
-## São três problemas diferentes
+## São quatro problemas diferentes
 
 Este é o ponto que custou mais tempo para entender. Não confunda um com o outro — as causas e
 os tratamentos são diferentes:
@@ -53,8 +53,21 @@ bloqueada (Win+L) e sem uso, e só volta com corte de energia. **Não é o Probl
 existe pedido de desligamento nenhum, a máquina morre em uso. Ver
 [Congelamento com o PC ocioso](#congelamento-com-o-pc-ocioso-tela-preta).
 
+**Problema 4 — o boot que morre antes do log existir.** Você liga, a tela fica preta, e só um
+novo corte de energia resolve. **O log de eventos não registra nada disso** — para ele aquele
+boot nunca aconteceu, e por isso o problema passou despercebido por muito tempo. Nesta máquina
+foram **52 tentativas de boot sem log contra 45 com log**. Ver
+[O boot que não deixa log](#o-boot-que-não-deixa-log-problema-4).
+
 > **Como saber qual é o seu:** rode `Check-VirtHealth.ps1 -History`. O placar separa
-> `travados no desligamento` (Problema 2) de `quedas em uso` (Problema 3).
+> `travados no desligamento` (Problema 2) de `quedas em uso` (Problema 3). Para o Problema 4 o
+> log de eventos é cego — use a contagem de `LastBootId` descrita na seção dele.
+
+> **Os quatro só aparecem com a virtualização ligada?** É a impressão nesta máquina, mas o log
+> **não prova**: dos 45 boots registrados, 42 subiram com `HYPERVISORLAUNCHTYPE=AUTO` e os
+> únicos 3 sem ele são os boots de setup de 03/08, quando a BIOS ainda estava sendo mexida.
+> Não existe período de controle limpo. Ver [Isto é firmware da placa?](#isto-é-firmware-da-placa)
+> para o experimento que decide.
 
 ---
 
@@ -84,6 +97,10 @@ Use `-History` para ver como cada sessão terminou. O placar separa `travados no
 ```powershell
 .\scripts\Check-VirtHealth.ps1 -History
 ```
+
+> **O que ele não vê:** boots que falharam antes de o log de eventos existir. Se você costuma
+> precisar de mais de um ciclo de energia para a máquina subir, conte-os pelo `LastBootId` — ver
+> [O boot que não deixa log](#o-boot-que-não-deixa-log-problema-4).
 
 ---
 
@@ -262,7 +279,7 @@ nenhum desligamento limpo produziu Event 44.~~
 
 ### Travamento de desligamento (a causa raiz do Problema 2)
 
-Nesta máquina, **14 de 35 desligamentos travaram**. Para medir:
+Nesta máquina, **18 de 44 desligamentos travaram**. Para medir:
 
 ```powershell
 .\scripts\Check-VirtHealth.ps1 -History
@@ -289,6 +306,35 @@ tempo a sessão estava de pé — é o que denuncia queda com a máquina parada.
 > é o `Event 41` do boot **seguinte**. Uma versão anterior deste script classificava esses casos
 > como limpos e subestimava o problema.
 
+#### Onde exatamente a máquina morre
+
+Comparando um desligamento limpo com um travado, a diferença é uma janela de 3 a 4 segundos:
+
+```
+limpo:   1074 → EventLog 6006 → Kernel-General 13
+travado: 1074 → EventLog 6006 → (nada)
+```
+
+O `6006` é o serviço de log de eventos se encerrando; o `13` é o SO desligando. Morrer entre os
+dois significa que **o modo usuário já tinha acabado**: não sobrou serviço nem aplicativo para
+culpar, e o que resta é o desligamento dos drivers na transição para S5. Foi assim nos quatro
+travamentos de 24 a 26/08/2026.
+
+Para ver isso no seu caso:
+
+```powershell
+Get-WinEvent -FilterHashtable @{LogName='System'} -MaxEvents 3000 |
+  Where-Object { ($_.ProviderName -eq 'EventLog' -and $_.Id -in 6005,6006,6008) -or
+                 ($_.ProviderName -eq 'Microsoft-Windows-Kernel-General' -and $_.Id -in 12,13) -or
+                 ($_.ProviderName -eq 'Microsoft-Windows-Kernel-Power' -and $_.Id -eq 41) -or
+                 ($_.ProviderName -eq 'User32' -and $_.Id -eq 1074) } |
+  Sort-Object TimeCreated | Format-Table TimeCreated, ProviderName, Id -AutoSize
+```
+
+> **Só uma parte dos travamentos gera bugcheck.** Dos quatro de 24 a 26/08, **um** produziu o
+> `0x133` e três morreram em silêncio, com `Event 41` trazendo `BugcheckCode=0`. Mesmo ponto de
+> morte, mas o watchdog só dispara às vezes — então não conte com o dump para todo travamento.
+
 Para investigar, ligue a instrumentação (exige Administrador):
 
 ```powershell
@@ -314,15 +360,16 @@ Esse raciocínio vale mais que qualquer log. Faça-o primeiro.
 
 #### Causa identificada nesta máquina: o stack GPIO da AMD
 
-Dois bugchecks `0x133` (DPC_WATCHDOG_VIOLATION) foram capturados, e a pilha do dump de kernel
-mostra a cadeia:
+**Três** bugchecks `0x133` (DPC_WATCHDOG_VIOLATION) foram capturados — 03/08, 07/08 e 24/08 de
+2026 — e a pilha mostra sempre a mesma cadeia. Este é o de 24/08:
 
 ```
 rsp+0x00020  ntoskrnl.exe+0xfc53c8   <- a rotina da DPC do bugcheck (param3)
-rsp+0x00558  amdgpio2.sys+0x93c0     <- driver GPIO da AMD
-rsp+0x00a40  msgpioclx.sys+0x13420   <- extensao de classe GPIO da Microsoft
-rsp+0x00a70  msgpioclx.sys+0x1287a
-rsp+0x00aa0  Wdf01000.sys+0x48ae6    <- framework KMDF
+rsp+0x00130  amdgpio2.sys+0x7120     <- driver GPIO da AMD
+rsp+0x001a8  amdgpio2.sys+0x93c0
+rsp+0x001d0  amdgpio2.sys+0x5280
+rsp+0x004c0  msgpioclx.sys+0x13420   <- extensao de classe GPIO da Microsoft
+rsp+0x004f0  msgpioclx.sys+0x1287a
 ```
 
 Uma DPC do controlador GPIO não termina, o watchdog dispara, e o desligamento morre. O GPIO
@@ -333,8 +380,12 @@ Duas coisas sustentam a leitura:
 
 - O endereço do `param3` do bugcheck aparece em `rsp+0x20`, no topo da pilha. Confirma que é a
   pilha certa, não sobra de frames antigos.
-- Os dois travamentos têm o **mesmo offset** `+0xFC53C8` dentro do ntoskrnl — só a base muda,
-  por KASLR. Mesmo caminho de código nas duas vezes.
+- Os três travamentos têm o **mesmo offset** `+0xFC53C8` dentro do ntoskrnl — só a base muda,
+  por KASLR. Mesmo caminho de código nas três vezes.
+
+> **O offset é medido, não estimado.** A base do `ntoskrnl` sai da própria lista de drivers do
+> dump (em 24/08, `0xfffff807de800000`), então `param3 − base` fecha exatamente em `0xFC53C8`.
+> Não é preciso supor alinhamento de página para chegar nesse número.
 
 **Correção a testar:** o `amdgpio2` vem do pacote de chipset da AMD e costuma ter uma versão
 anterior guardada no DriverStore. Reverta em *Gerenciador de Dispositivos → Dispositivos de
@@ -360,14 +411,36 @@ Depois de `Enable-Diagnostics.ps1 -FullDump`, o próximo bugcheck gera `C:\Windo
 O caminho normal é o **WinDbg** (grátis na Microsoft Store): abra o dump e rode `!analyze -v`.
 Com símbolos ele nomeia a função, não só o módulo.
 
-Se o WinDbg não estiver disponível, dá para chegar ao módulo culpado lendo o dump direto. O
-essencial:
+Se o WinDbg não estiver disponível, dá para chegar ao módulo culpado lendo o dump direto.
+**Comece olhando o `DumpType`, em `0xF98` do cabeçalho** — ele decide qual dos dois caminhos
+abaixo você precisa, e a diferença de esforço entre eles é enorme.
+
+**`DumpType = 4` (triage) — minidumps e todos os live dumps. Caminho fácil.**
+
+Um dump de triagem já traz mastigado o que interessa: em `0x2000` há um cabeçalho com offsets
+*absolutos de arquivo* para a lista de drivers e para a pilha já extraída. Não é preciso traduzir
+endereço nenhum.
+
+| Campo | Offset (a partir de `0x2000`) |
+|---|---|
+| `ContextOffset` | `+0x0c` |
+| `CallStackOffset` / `SizeOfCallStack` | `+0x28` / `+0x2c` |
+| `DriverListOffset` / `DriverCount` | `+0x30` / `+0x34` |
+| `StringPoolOffset` | `+0x38` |
+| `TopOfStack` | `+0x48` |
+
+Cada entrada da lista de drivers tem passo `(StringPoolOffset − DriverListOffset) / DriverCount`
+e três campos úteis: o offset do nome no string pool em `+0x00`, o `DllBase` em `+0x38` e o
+`SizeOfImage` em `+0x48`. O nome é um `ULONG` de comprimento em WCHARs seguido da string UTF-16.
+Com isso monta-se a tabela base→módulo e resolve-se cada qword da pilha.
+
+**`DumpType = 6` (bitmap) — o `MEMORY.DMP` completo. Caminho difícil.**
 
 - O cabeçalho traz `DirectoryTableBase` (`0x10`), `PsLoadedModuleList` (`0x20`), o código do
   bugcheck (`0x38`) e os quatro parâmetros (`0x40`).
-- Dumps modernos usam o formato **bitmap**: em `0x2000` há a assinatura `SDMPDUMP`, e as páginas
-  presentes são indicadas por um bitmap de PFNs. O deslocamento de uma página no arquivo é a
-  posição ordinal do seu bit, não o endereço físico.
+- Em `0x2000` há a assinatura `SDMPDUMP`, e as páginas presentes são indicadas por um bitmap de
+  PFNs. O deslocamento de uma página no arquivo é a posição ordinal do seu bit, não o endereço
+  físico.
 - Com o `DirectoryTableBase` dá para traduzir endereços virtuais pelas tabelas de página de 4
   níveis (tratando páginas grandes de 1 GB e 2 MB) e percorrer o `PsLoadedModuleList` para
   mapear endereço → módulo.
@@ -376,6 +449,14 @@ essencial:
 
 O sinal de que a pilha é a certa: o **`param3` do bugcheck aparece no topo dela**. Se não
 aparecer, você está olhando frames obsoletos e a atribuição não vale.
+
+> **Na prática, o caminho difícil quase nunca é necessário.** Para todo bugcheck há um minidump
+> em `C:\Windows\Minidump`, que é triage e responde a mesma pergunta. O `MEMORY.DMP` só vale a
+> pena quando você precisa de estado que o triage não guarda.
+
+> **A hora dentro do arquivo é confiável; o nome nem sempre.** O `SystemTime` fica em `0xFA8` do
+> cabeçalho, em FILETIME UTC. Num minidump ela é a hora em que o dump foi *extraído* no boot
+> seguinte, não a do crash; num live dump é a hora da captura, e essa é a que interessa.
 
 #### Se não for o seu caso, na ordem
 
@@ -426,18 +507,59 @@ Os dois congelamentos de 22/08/2026 nesta máquina:
 | | Congelamento 1 | Congelamento 2 |
 |---|---|---|
 | Último evento antes de morrer | 13:10:24 | 14:50:54 |
+| **Live dump capturado** | **13:14:50** | **14:52:07** |
 | Sinal de agonia | — | `7011` WerSvc: timeout de 30 s às 14:52:37 e 14:53:07 |
 | Religou em | 14:07:33 | 15:03:27 |
 | `Kernel-Power 41` no boot | sim | sim |
 
-**Não houve bugcheck.** O `Event 41` traz `BugcheckCode=0`, `PowerButtonTimestamp=0`,
-`SleepInProgress=0`. Sem BSOD, sem dump, sem nada em `C:\Windows\LiveKernelReports`. O kernel
-nem chegou na rotina de crash — é congelamento total, e não crash de driver como os `0x133`
-de 03 e 07/08.
+**Não houve bugcheck**, mas isso não quer dizer que não há rastro. O `Event 41` traz
+`BugcheckCode=0`, `PowerButtonTimestamp=0`, `SleepInProgress=0` — sem BSOD e sem `MEMORY.DMP`.
+O que existe é um **live dump**, e nos dois casos ele é *a última coisa que a máquina fez* antes
+de congelar.
 
-Para conferir isso no seu caso:
+> **Erro que custou caro aqui: listar `C:\Windows\LiveKernelReports` sem ser Administrador.**
+> A pasta exige elevação. Sem ela o `Get-ChildItem` lança *"acesso ao caminho foi negado"* — mas
+> com `-ErrorAction SilentlyContinue`, que é o reflexo de quem está varrendo várias pastas, o erro
+> some e **o resultado é indistinguível de pasta vazia**. Uma versão anterior deste guia concluiu
+> daí que "não havia nada para analisar" e travou a investigação do Problema 3 numa hipótese não
+> testável. Havia oito dumps na pasta.
+>
+> Não suprima o erro numa checagem cuja conclusão é "não existe nada aqui": rode elevado e sem
+> `-EA SilentlyContinue`, para que a diferença entre *vazio* e *sem permissão* apareça.
+
+Os três congelamentos em uso que deixaram rastro têm **o mesmo código e a mesma pilha**:
+
+```
+0x193 (VIDEO_DXGKRNL_LIVEDUMP), subcodigo 0x810, contexto System
+
+  dxgkrnl.sys+0xc60e0
+  dxgkrnl.sys+0x196c70
+  dxgkrnl.sys+0x196ec4
+  dxgkrnl.sys+0x196de0
+```
+
+| Arquivo | Quando | Corresponde a |
+|---|---|---|
+| `WATCHDOG-20260808-2245.dmp` | 08/08 22:45:01 | queda em uso de 08/08 |
+| `WATCHDOG-20260822-1314.dmp` | 22/08 13:14:50 | congelamento 1 |
+| `WATCHDOG-20260822-1452.dmp` | 22/08 14:52:07 | congelamento 2 |
+
+Não é o `amdgpio2` do Problema 2: a pilha é do **kernel do DirectX**, não do GPIO. E em 07/08 há
+dois live dumps `0x141` (VIDEO_ENGINE_TIMEOUT_DETECTED) cujo `param2` cai dentro do
+`amdkmdag.sys` — o driver de vídeo da AMD nomeado diretamente. O Problema 3 tem assinatura de
+stack gráfico.
+
+> **Nem todo live dump é falha.** O `WATCHDOG-20260825-1400.dmp` também é `0x193`, mas com
+> subcódigo `0x815`, pilha em `watchdog.sys` e horário batendo no minuto com a instalação do
+> `amdkmdag.sys`. É reset de display durante troca de driver — compare **subcódigo e pilha**,
+> não só o código do bugcheck.
+
+Para conferir isso no seu caso (**PowerShell como Administrador**):
 
 ```powershell
+Get-ChildItem C:\Windows\LiveKernelReports -Recurse -File |
+  Select-Object LastWriteTime, Length, FullName
+
 Get-WinEvent -FilterHashtable @{LogName='System'; Id=41} -MaxEvents 5 | ForEach-Object {
   $x = [xml]$_.ToXml(); $h = @{}
   $x.Event.EventData.Data | ForEach-Object { $h[$_.Name] = $_.'#text' }
@@ -446,9 +568,23 @@ Get-WinEvent -FilterHashtable @{LogName='System'; Id=41} -MaxEvents 5 | ForEach-
 } | Format-Table -AutoSize
 ```
 
-> **`Bugcheck=0` é informação, não ausência de informação.** Quer dizer que o congelamento foi
-> duro o bastante para o próprio caminho de crash não rodar. Isso já exclui a família inteira de
-> falhas que produzem BSOD — e portanto exclui procurar dump, que não vai existir.
+O código do bugcheck de um live dump está no offset `0x38` do arquivo, e os quatro parâmetros
+em `0x40` — dá para triar a pasta inteira sem abrir dump nenhum:
+
+```powershell
+Get-ChildItem C:\Windows\LiveKernelReports -Recurse -Filter *.dmp | ForEach-Object {
+  $fs = [IO.File]::OpenRead($_.FullName); $b = New-Object byte[] 0x48
+  $null = $fs.Read($b, 0, 0x48); $fs.Close()
+  [pscustomobject]@{ Arquivo = $_.Name
+                     Bugcheck = '0x{0:x}' -f [BitConverter]::ToUInt32($b, 0x38)
+                     Sub      = '0x{0:x}' -f [BitConverter]::ToUInt64($b, 0x40) }
+} | Format-Table -AutoSize
+```
+
+> **`Bugcheck=0` no `Event 41` é informação, não ausência de informação.** Quer dizer que o
+> congelamento foi duro o bastante para o caminho de crash não rodar, o que exclui a família
+> inteira de falhas que produzem BSOD. **Mas não exclui procurar dump** — o live dump é gravado
+> por outro caminho, antes do congelamento fechar, e é justamente ele que sobrou aqui.
 
 #### O que já está descartado
 
@@ -457,8 +593,19 @@ Get-WinEvent -FilterHashtable @{LogName='System'; Id=41} -MaxEvents 5 | ForEach-
   oferece suporte"*. A máquina não tem como suspender, então não pode travar suspendendo.
 - **Não é erro de hardware reportado.** Zero eventos WHEA, zero erros de storage, ambos os SSDs
   em `Healthy`.
-- **Não é um aplicativo.** Nada no log de Aplicativo nas horas em volta. E o `WaitToKillServiceTimeout`
-  de 5 s já descarta serviço em modo usuário, como no Problema 2.
+- **Não é um aplicativo.** Nada de anormal no log de Aplicativo nas horas em volta. E o
+  `WaitToKillServiceTimeout` de 5 s já descarta serviço em modo usuário, como no Problema 2.
+
+> **Cuidado ao datar a morte pelo log `System` sozinho.** Na queda de 26/08/2026 o `System` para
+> às 14:13:03, mas o log `Application` continua até **14:21:00** — oito minutos a mais de vida.
+> O `-History` marca essa hora com `~` justamente porque ela é inferida; para saber quando a
+> máquina realmente morreu, olhe todos os logs:
+>
+> ```powershell
+> Get-WinEvent -FilterHashtable @{LogName='Application','System','Setup'
+>   StartTime=[datetime]'2026-08-26 14:00'; EndTime=[datetime]'2026-08-26 15:17'} |
+>   Sort-Object TimeCreated | Select-Object -Last 5
+> ```
 
 #### A hipótese principal: a transição de energia do monitor
 
@@ -476,11 +623,15 @@ powercfg /q SCHEME_CURRENT SUB_DISK
 powercfg /q SCHEME_CURRENT SUB_PCIEXPRESS
 ```
 
-> **Ressalva honesta:** um congelamento duro não deixa rastro, então isto é hipótese, não
-> conclusão. O `Kernel-Power 566` que aparece pouco antes dos dois travamentos é evento
-> rotineiro (4 a 28 por dia nesta máquina) — ele é só a última coisa logada porque a máquina
-> estava ociosa, e **não prova causalidade**. O que é sólido: morreu ociosa e bloqueada, sem
-> bugcheck e sem pedido de desligamento.
+O live dump reforça essa direção: a pilha é toda de `dxgkrnl`, e uma transição de energia de
+display é exatamente o que faz o `dxgkrnl` conversar com o driver de vídeo em modo kernel.
+
+> **Ressalva honesta:** a pilha diz *onde* o kernel estava, não *por quê*. O `dxgkrnl` ser o
+> módulo não prova que o gatilho foi o `VIDEOIDLE`; prova que o stack gráfico estava envolvido.
+> O `Kernel-Power 566` que aparece pouco antes dos travamentos é evento rotineiro (4 a 28 por dia
+> nesta máquina) e **não prova causalidade** — ele é só a última coisa logada porque a máquina
+> estava ociosa. O que é sólido: morreu ociosa e bloqueada, sem pedido de desligamento, com o
+> `dxgkrnl` capturando um live dump no mesmo minuto.
 
 #### Testes, do mais barato ao mais caro
 
@@ -505,8 +656,9 @@ Get-CimInstance Win32_PnPEntity | Where-Object Name -match 'GPIO' | ForEach-Obje
 }
 ```
 
-**3. Instrumentar antes do próximo travamento.** Um congelamento que não gera bugcheck não
-deixa nada para analisar. O instrumento certo é o `CrashOnCtrlScroll`: com ele ligado, **Ctrl
+**3. Instrumentar antes do próximo travamento.** Nem todo congelamento deixa live dump — dos
+sete desta máquina, três deixaram. O instrumento que fecha a lacuna é o `CrashOnCtrlScroll`: com
+ele ligado, **Ctrl
 direito + ScrollLock duas vezes** força um bugcheck com dump durante o travamento — o que
 nomearia o driver culpado. Depende do teclado ainda responder, o que num congelamento duro pode
 não acontecer, mas é barato tentar.
@@ -539,6 +691,93 @@ congelamento sem bugcheck que só sai com corte de energia. Fica por último por
 ```powershell
 Get-Partition -DriveLetter C | Get-Disk | Select-Object FriendlyName, FirmwareVersion, BusType
 ```
+
+### O boot que não deixa log (Problema 4)
+
+Sintoma: você liga, a tela fica preta ou o PC parece morto, e só um novo corte de energia
+resolve. Depois, quando finalmente sobe, **o log de eventos não tem nada** sobre a tentativa que
+falhou. É por isso que este problema demorou tanto a ser notado: todas as ferramentas que olham
+o log de eventos — o `-History` deste repositório inclusive — são cegas para ele.
+
+#### Como contar os boots que falharam
+
+O que enxerga esses boots é o `bootstat.dat`, que o carregador do Windows atualiza a **cada
+tentativa de boot**, tenha ela dado certo ou não. O `Kernel-Boot Event 20` publica esse contador:
+
+```powershell
+Get-WinEvent -FilterHashtable @{LogName='System'
+  ProviderName='Microsoft-Windows-Kernel-Boot'; Id=20} | Sort-Object TimeCreated | ForEach-Object {
+  $x = [xml]$_.ToXml(); $h = @{}
+  $x.Event.EventData.Data | ForEach-Object { $h[$_.Name] = $_.'#text' }
+  [pscustomobject]@{ Boot = $_.TimeCreated; BootId = [int]$h['LastBootId'] + 1
+                     BootAnteriorOk = $h['LastBootGood']; DesligamentoOk = $h['LastShutdownGood'] }
+} | Format-Table -AutoSize
+```
+
+O `BootId` é sequencial. **Todo buraco na sequência é um boot que aconteceu e não deixou log.**
+Se entre dois boots registrados o número pula de 93 para 97, três tentativas morreram no meio.
+
+Além do buraco, a própria linha acusa: `LastBootGood = false` quer dizer que o boot anterior foi
+marcado como malsucedido pelo próprio Windows.
+
+#### O que isso mostrou nesta máquina
+
+```
+17/08 12:03   69
+18/08 12:34   70
+19/08 19:32   71     <- 16 a 22/08: a sequencia limpa do KB5121003.
+20/08 12:55   72        ZERO buracos. isso valida a metrica.
+21/08 13:23   73
+22/08 11:26   74
+22/08 14:07   77   +2 falhos   (congelamento as 13:14)
+...
+25/08 12:08   85
+26/08 12:27   91   +5 falhos   (travamento de desligamento as 22:22 de 25/08)
+26/08 15:17   92
+26/08 16:20   93
+26/08 16:35   94
+26/08 20:56   97   +2 falhos   (travamento de desligamento as 18:15)
+
+total: 52 boots sem log  vs  45 boots com log
+```
+
+Duas leituras saem daí:
+
+- **A métrica é confiável.** O período de 16 a 22/08, que o `-History` já mostrava como seis
+  desligamentos limpos seguidos, tem **zero** buracos. Os buracos não são ruído: eles aparecem
+  exatamente onde as outras falhas aparecem.
+- **Toda falha dura é seguida de 1 a 5 boots que falham.** É a razão pela qual o
+  [ciclo de energia](#o-ciclo-de-energia) precisa ser repetido às vezes — agora com número, e não
+  com "às vezes precisa insistir".
+
+#### O que morre nesses boots
+
+Os boots falhos chegam longe: carregam o driver de vídeo e só então morrem. O rastro são live
+dumps `0x144` (`BUGCODE_USB3_DRIVER`), com `USBXHCI.SYS` e `Wdf01000.sys` na pilha, gravados
+**dentro dos buracos da sequência**:
+
+| Arquivo | Quando | Boot com log seguinte |
+|---|---|---|
+| `USBXHCI-20260808-1131.dmp` | 08/08 11:31:52 | 08/08 12:29:05 |
+| `USBXHCI-20260814-1202.dmp` | 14/08 12:02:39 | 14/08 12:06:08 |
+| `USBXHCI-20260826-2049.dmp` | 26/08 20:49:32 | 26/08 20:56:37 |
+
+O de 26/08 é o mais claro: dump às 20:49:32, e o `Kernel-General 12` do boot que deu certo só às
+20:56:37. Sete minutos em que a máquina estava ligada, com drivers carregados, e o log de eventos
+não registra absolutamente nada.
+
+> **Por que o log fica vazio.** As gravações no `.evtx` são bufferizadas. Um boot que morre antes
+> do primeiro flush perde tudo o que já tinha sido enfileirado — inclusive os eventos de
+> `Kernel-Boot` que teriam datado a tentativa. O `bootstat.dat` sobrevive porque é escrito pelo
+> carregador, antes de o kernel subir.
+
+#### O que fazer
+
+Não há correção conhecida separada aqui: o Problema 4 acompanha os Problemas 2 e 3 e some junto
+com eles. O valor da contagem é ser **a medida mais sensível que existe nesta máquina** — 52
+eventos contra 18 travamentos de desligamento. Ao testar qualquer mudança
+([BIOS, IOMMU, driver](#isto-é-firmware-da-placa)), compare a contagem de buracos antes e depois:
+ela reage antes do placar do `-History`.
 
 ### Tela preta de boot: "Seu dispositivo encontrou um problema" (SrtTrail.txt)
 
@@ -624,6 +863,110 @@ exigentes, considere migrá-las para o próprio Hyper-V, onde rodam nativas.
 
 ---
 
+## Isto é firmware da placa?
+
+A leitura mais provável, com o que há hoje: **o defeito é do firmware da placa, e o hypervisor é
+o gatilho que o expõe.** Nem bug do Windows, nem bug de um driver isolado.
+
+#### O que sustenta isso
+
+- **Sobreviveu a duas instalações limpas do Windows e a uma troca de GPU entre fabricantes**
+  (NVIDIA → AMD). Isso descarta estado do sistema operacional, sujeira de driver e o driver de
+  vídeo como causa de fundo.
+- **São três stacks de dispositivo sem relação entre si.** GPIO/ACPI no Problema 2, `dxgkrnl` no
+  Problema 3, USB xHCI no Problema 4. Um bug de driver não atinge os três ao mesmo tempo. A única
+  camada abaixo de todos é a plataforma: tabelas ACPI, roteamento de interrupção, IOMMU.
+- **Os três são detectores de *timeout*.** `0x133` é watchdog de DPC, `0x193` é watchdog do
+  `dxgkrnl`, `0x144` é timeout de comando do xHCI. Nenhum deles é "acesso inválido" — todos são
+  "alguém demorou demais". Uma plataforma marginal só precisa de um empurrão para estourar o
+  orçamento de latência dos três de uma vez.
+- **Os três acontecem em transições de energia ou de inicialização**: desligamento para S5,
+  monitor desligando com o PC ocioso, enumeração de dispositivos no boot. É território de
+  firmware.
+- **A placa já falha em firmware de forma comprovada e independente:** não suporta nenhum estado
+  de baixo consumo e erra a gravação da variável UEFI `SBAT` em 100% dos boots. Ver
+  [Notas honestas sobre esta placa](#notas-honestas-sobre-esta-placa).
+
+Com o Hyper-V ativo, as interrupções e o DMA da partição raiz passam a ser mediados pelo
+hypervisor, e o IOMMU entra no caminho. Isso adiciona latência a exatamente os caminhos que os
+três watchdogs vigiam — o que explica a impressão de que "só acontece com virtualização ligada".
+
+#### O que o log **não** prova
+
+A frase "sem virtualização funciona perfeitamente" é plausível, mas **não está demonstrada aqui**.
+Dos 45 boots registrados, 42 subiram com `HYPERVISORLAUNCHTYPE=AUTO`; os únicos 3 sem ele são os
+boots de setup de 03/08, com a BIOS sendo mexida no meio. Não existe período de controle. Para
+verificar de verdade:
+
+```powershell
+# em quais boots o hypervisor subiu
+Get-WinEvent -FilterHashtable @{LogName='System'
+  ProviderName='Microsoft-Windows-Kernel-Boot'; Id=27} | Sort-Object TimeCreated | ForEach-Object {
+  $x = [xml]$_.ToXml()
+  '{0}  {1}' -f $_.TimeCreated, ($x.Event.EventData.Data |
+    Where-Object Name -eq 'LoadOptions').'#text'
+}
+```
+
+**O experimento que decide:** `bcdedit /set hypervisorlaunchtype off`, uma semana de uso normal,
+e depois compare **os buracos de `BootId`** (ver [Problema 4](#o-boot-que-não-deixa-log-problema-4))
+e o placar do `-History`. Se os buracos forem a zero, a hipótese está confirmada. Reverte com
+`bcdedit /set hypervisorlaunchtype auto`. Custo: uma semana sem Docker/WSL2.
+
+#### Testes, do mais barato ao mais caro
+
+Todos reversíveis. Faça **um de cada vez** e meça com a contagem de `BootId`, que é a métrica
+mais sensível (52 eventos contra 18 travamentos).
+
+**1. Tirar o IOMMU do hypervisor — sem mexer na BIOS.** Mantém Hyper-V, WSL2 e Docker
+funcionando; só diz ao hypervisor para não programar o IOMMU. Se as tabelas `IVRS` da placa
+forem o problema, isto resolve sem tocar em firmware.
+
+```powershell
+bcdedit /set hypervisoriommupolicy disable      # reverte: bcdedit /deletevalue hypervisoriommupolicy
+```
+
+**2. Trocar o escalonador do hypervisor.** O padrão no Windows cliente é o *root scheduler*, que
+adiciona latência de agendamento à partição raiz — justamente o que estoura watchdog.
+
+```powershell
+bcdedit /set hypervisorschedulertype classic    # reverte: bcdedit /deletevalue hypervisorschedulertype
+```
+
+**3. BIOS: `IOMMU = Disabled`.** Mesmo alvo do teste 1, um nível abaixo. Fica em
+`Advanced → AMD CBS → NBIO Common Options`. Só vale a pena se o teste 1 não mudou nada.
+
+**4. BIOS: os dois ajustes clássicos de AM4 para travamento em ocioso.** Alvo direto do
+Problema 3.
+
+| Caminho | Ajuste |
+|---|---|
+| `Advanced → AMD CBS → CPU Common Options → Global C-state Control` | **Disabled** |
+| `Advanced → AMD CBS → Power Supply Idle Control` | **Typical Current Idle** |
+
+**5. BIOS: `ErP` / `Deep Sleep` desligado.** Afeta o power-off final para S5 — exatamente onde o
+Problema 2 morre.
+
+**6. Reverter o driver GPIO da AMD.** Continua valendo e continua não tendo sido feito nesta
+máquina (`ACPI\AMDI0030` segue em `amdgpio2` 2.2.0.137). Ver
+[o stack GPIO](#causa-identificada-nesta-máquina-o-stack-gpio-da-amd).
+
+**7. BIOS nova.** Esta placa está em `AB5N1 0.03` (build 12/06/2025) com AGESA
+`ComboAm4v2PI 1.2.0.Ca`, e não há utilitário de flash na interface. Fabricante pequeno: pode
+simplesmente não existir versão mais nova. Fica por último pelo risco, não pela probabilidade.
+
+> **Antes de qualquer um desses, ligue a instrumentação.** Nesta máquina o
+> `Enable-Diagnostics.ps1` nunca chegou a ser executado — `VerboseStatus`, `CrashOnCtrlScroll` e
+> `DedicatedDumpFile` estão todos vazios, e o pagefile continua em 4864 MB, com o `volmgr Event
+> 46` disparando a cada boot. Três dos quatro travamentos recentes não deixaram nada por causa
+> disso.
+>
+> ```powershell
+> .\scripts\Enable-Diagnostics.ps1 -FullDump -CrashKey
+> ```
+
+---
+
 ## Notas honestas sobre esta placa
 
 - A interface da BIOS é enxuta e os menus AGESA vêm "crus" (o XMP aparece dentro de
@@ -654,6 +997,11 @@ exigentes, considere migrá-las para o próprio Hyper-V, onde rodam nativas.
 | Script | Altera o sistema? | Para quê |
 |---|---|---|
 | [`Check-VirtHealth.ps1`](scripts/Check-VirtHealth.ps1) | Não | Diagnóstico. Diz se é caso de ciclo de energia ou de BIOS; com `-History`, separa desligamento travado de queda em uso |
+
+> **O `-History` não enxerga o [Problema 4](#o-boot-que-não-deixa-log-problema-4).** Ele lê o log
+> de eventos, e um boot que falha antes do primeiro flush não deixa nada lá — nesta máquina são 52
+> tentativas invisíveis contra 45 registradas. Para contá-las, use a consulta de `LastBootId` da
+> seção do Problema 4.
 | [`Enable-Diagnostics.ps1`](scripts/Enable-Diagnostics.ps1) | **Sim** (reversível com `-Revert`) | Liga `VerboseStatus`, retenção de log e, com `-FullDump`, dump de kernel com arquivo dedicado; com `-CrashKey`, o `CrashOnCtrlScroll` |
 
 Ambos são escritos para Windows PowerShell 5.1 e detectam eventos por **ID + Provider**, nunca
