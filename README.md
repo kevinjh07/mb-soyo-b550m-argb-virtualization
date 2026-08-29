@@ -1004,6 +1004,56 @@ comportamento intermitente já conhecido — que inclui silêncios longos.
 Enquanto isso, **não aplique os testes 2 a 7.** Dois ajustes ao mesmo tempo e a próxima
 sequência limpa não diz qual dos dois funcionou.
 
+**Data de leitura: 03/09/2026** — 7,4 dias, com margem sobre a barra de 6,5. A janela precisa
+também de **pelo menos 8 desligamentos**, para ser comparável à de 16–22/08: o que se mede é por
+ciclo, então a máquina tem de ser desligada no uso normal, não deixada ligada a semana inteira.
+
+Leia antes disso se travar, congelar ou precisar de dois ciclos de energia para subir — falha é
+conclusiva na hora, só o sucesso precisa da janela inteira.
+
+Como Administrador, em qualquer momento da janela:
+
+```powershell
+$ini = Get-Date '2026-08-27 01:38'
+"=== janela: {0:dd/MM HH:mm} ate agora ({1:N1} dias) ===" -f $ini, ((Get-Date) - $ini).TotalDays
+
+'--- desligamentos ---'
+$ev = Get-WinEvent -FilterHashtable @{LogName='System'; Id=6006,13,12; StartTime=$ini} -EA SilentlyContinue |
+      Where-Object { $_.ProviderName -in 'EventLog','Microsoft-Windows-Kernel-General' } | Sort-Object TimeCreated
+$lim = 0; $trv = 0
+for ($i=0; $i -lt $ev.Count; $i++) {
+  if ($ev[$i].Id -ne 6006) { continue }
+  $ok = $false
+  for ($j=$i+1; $j -lt [Math]::Min($i+4,$ev.Count); $j++) {
+    if ($ev[$j].Id -eq 13) { $ok = $true; break }
+    if ($ev[$j].Id -eq 12) { break }
+  }
+  if ($ok) { $lim++ } else { $trv++ }
+  '  {0}  {1}' -f $ev[$i].TimeCreated.ToString('dd/MM HH:mm'), $(if($ok){'limpo'}else{'TRAVOU'})
+}
+"  => $lim limpos, $trv travados"
+
+'--- BootId (buraco = boot que nao deixou log) ---'
+$ant = $null
+Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-Kernel-Boot'; Id=20; StartTime=$ini} -EA SilentlyContinue |
+  Sort-Object TimeCreated | ForEach-Object {
+    $x=[xml]$_.ToXml(); $h=@{}; $x.Event.EventData.Data | ForEach-Object { $h[$_.Name]=$_.'#text' }
+    $id=[int]$h['LastBootId']
+    $gap = if ($ant -ne $null -and $id -ne $ant+1) { "  <== BURACO de $($id-$ant-1)" } else { '' }
+    '  {0}  BootId={1}  BootAnteriorOk={2}{3}' -f $_.TimeCreated.ToString('dd/MM HH:mm'), $id, $h['LastBootGood'], $gap
+    $ant=$id
+  }
+
+'--- dumps novos (exige Administrador) ---'
+foreach ($p in 'C:\Windows\Minidump','C:\Windows\LiveKernelReports') {
+  try {
+    $n = @(Get-ChildItem $p -Recurse -File -EA Stop | Where-Object LastWriteTime -gt $ini)
+    if ($n.Count) { $n | Select-Object LastWriteTime,Name | Format-Table -AutoSize }
+    else { "  $p  ->  nenhum" }
+  } catch { "  $p  ->  ERRO: $($_.Exception.Message)" }
+}
+```
+
 O Problema 3 (congelamento ocioso) também não apareceu: todos os `Kernel-Boot Id=20` da janela
 trazem `LastShutdownGood=true`, não há nenhum `Kernel-Power 41`, e as pastas de dump estão
 paradas desde antes da mudança:
