@@ -982,18 +982,24 @@ Parcial até 28/08 21:46 — **4 sessões, 4 desligamentos limpos, nenhum buraco
 **Isto ainda não decide nada.** A máquina já produziu uma sequência melhor sem mudança nenhuma
 aplicada:
 
-| Janela | Mudança aplicada | Desligamentos limpos seguidos |
-|---|---|---|
-| 16/08 00:46 – 22/08 21:54 | **nenhuma** | **8, em 7 dias** |
-| 27/08 01:38 – 28/08 19:02 | teste 1 | 4, em 1,8 dia |
+| Janela | Mudança aplicada | Desligamentos limpos seguidos | Dumps na janela |
+|---|---|---|---|
+| 16/08 00:46 – 22/08 13:14 | **nenhuma** | 6 | **nenhum, em 6,5 dias** |
+| 16/08 00:46 – 22/08 21:54 | **nenhuma** | **8, em 7 dias** | 2 (`WATCHDOG`, 22/08) |
+| 27/08 01:38 – 28/08 19:02 | teste 1 | 4, em 1,8 dia | nenhum |
 
 Com a taxa de travamento da linha de base (18 em 44 sessões, ~41%), quatro desligamentos limpos
 seguidos saem por acaso em cerca de **1 chance em 8**. E a janela atual é rasa: a máquina passou
 26 das 44 horas desligada.
 
-**O critério de parada:** o teste 1 só significa alguma coisa quando bater a sequência de
-16–22/08 — mais de 8 desligamentos limpos, mais de 7 dias, com uso normal. Até lá, o resultado
-é indistinguível do comportamento intermitente já conhecido.
+A primeira linha da tabela é a que importa, e ela **piora** o caso do teste 1. Cruzar o placar
+de desligamento com as datas dos dumps mostra que a máquina já emendou **6 dias e meio sem
+travar e sem gerar um único dump**, entre 16/08 e a tarde de 22/08, com o sistema exatamente
+como estava. Os dois `WATCHDOG` de 22/08 caem no fim daquela janela, não no meio.
+
+**O critério de parada:** o teste 1 só significa alguma coisa quando passar de **6,5 dias
+corridos com zero travamento e zero dump**. Até lá o resultado é indistinguível do
+comportamento intermitente já conhecido — que inclui silêncios longos.
 
 Enquanto isso, **não aplique os testes 2 a 7.** Dois ajustes ao mesmo tempo e a próxima
 sequência limpa não diz qual dos dois funcionou.
@@ -1004,8 +1010,21 @@ paradas desde antes da mudança:
 
 | Pasta | Arquivos | Mais recente |
 |---|---|---|
-| `C:\Windows\Minidump` | 3 | 24/08 10:26 — os três bugchecks `0x133` do `amdgpio2` |
+| `C:\Windows\Minidump` | 3 | 24/08 10:26 — os bugchecks `0x133` do `amdgpio2` |
 | `C:\Windows\LiveKernelReports` | 11 | 26/08 20:49 — ~5 h **antes** do teste começar |
+
+Os live dumps se separam em duas famílias pelo nome, e isso é informação nova:
+
+| Família | Qtd. | Datas |
+|---|---|---|
+| `WATCHDOG-*` | 7 | 07/08 (×3), 08/08, **22/08 (×2)**, 25/08 |
+| `USBXHCI-*` | 4 | 08/08, 14/08, 15/08, **26/08 20:49** |
+
+Os `USBXHCI-*` são a descoberta: o stack USB3 está gerando live dump **com a máquina de pé**, não
+só no boot que falha. Até aqui o `0x144 BUGCODE_USB3_DRIVER` estava catalogado como assinatura do
+[Problema 4](#o-boot-que-não-deixa-log-problema-4); estes quatro mostram o mesmo stack falhando e
+se recuperando durante o uso normal — o de 26/08 20:49 sete minutos antes do boot que registrou
+`LastBootGood=false`. Classificação pelo nome do arquivo, ainda não pelo conteúdo do dump.
 
 Isso descarta a alternativa que mais atrapalha a leitura: **a via de captura está provada viva.**
 Ela produziu 14 artefatos até cinco horas antes da mudança, então o silêncio desde 27/08 é
