@@ -971,6 +971,40 @@ simplesmente não existir versão mais nova. Fica por último pelo risco, não p
 > (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\kbdhid\Parameters').CrashOnCtrlScroll
 > ```
 
+#### Estado do teste 1 (em andamento desde 27/08/2026)
+
+O teste 1 está armado e **confirmado no boot**, não apenas no `bcdedit`: desde `BootId 97`
+(27/08 01:38), todo `Kernel-Boot Id=27` traz `HYPERVISORIOMMUPOLICY=DISABLE` nas `LoadOptions`.
+
+Parcial até 28/08 21:46 — **4 sessões, 4 desligamentos limpos, nenhum buraco de `BootId`
+(97 → 98 → 99 → 100), nenhum boot sujo.**
+
+**Isto ainda não decide nada.** A máquina já produziu uma sequência melhor sem mudança nenhuma
+aplicada:
+
+| Janela | Mudança aplicada | Desligamentos limpos seguidos |
+|---|---|---|
+| 16/08 00:46 – 22/08 21:54 | **nenhuma** | **8, em 7 dias** |
+| 27/08 01:38 – 28/08 19:02 | teste 1 | 4, em 1,8 dia |
+
+Com a taxa de travamento da linha de base (18 em 44 sessões, ~41%), quatro desligamentos limpos
+seguidos saem por acaso em cerca de **1 chance em 8**. E a janela atual é rasa: a máquina passou
+26 das 44 horas desligada.
+
+**O critério de parada:** o teste 1 só significa alguma coisa quando bater a sequência de
+16–22/08 — mais de 8 desligamentos limpos, mais de 7 dias, com uso normal. Até lá, o resultado
+é indistinguível do comportamento intermitente já conhecido.
+
+Enquanto isso, **não aplique os testes 2 a 7.** Dois ajustes ao mesmo tempo e a próxima
+sequência limpa não diz qual dos dois funcionou.
+
+> O Problema 3 (congelamento ocioso) também não apareceu na janela: todos os `Kernel-Boot Id=20`
+> trazem `LastShutdownGood=true` e não há nenhum `Kernel-Power 41`. Para fechar de vez falta a
+> checagem elevada de `C:\Windows\LiveKernelReports` e `C:\Windows\Minidump` — **sem
+> Administrador as duas pastas negam acesso, não devolvem vazio.** Uma checagem com
+> `-ErrorAction SilentlyContinue` aqui mente: engole o `PermissionDenied` e parece "nada
+> encontrado".
+
 ---
 
 ## Notas honestas sobre esta placa
