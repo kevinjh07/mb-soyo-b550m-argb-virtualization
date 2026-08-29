@@ -998,12 +998,35 @@ seguidos saem por acaso em cerca de **1 chance em 8**. E a janela atual é rasa:
 Enquanto isso, **não aplique os testes 2 a 7.** Dois ajustes ao mesmo tempo e a próxima
 sequência limpa não diz qual dos dois funcionou.
 
-> O Problema 3 (congelamento ocioso) também não apareceu na janela: todos os `Kernel-Boot Id=20`
-> trazem `LastShutdownGood=true` e não há nenhum `Kernel-Power 41`. Para fechar de vez falta a
-> checagem elevada de `C:\Windows\LiveKernelReports` e `C:\Windows\Minidump` — **sem
-> Administrador as duas pastas negam acesso, não devolvem vazio.** Uma checagem com
-> `-ErrorAction SilentlyContinue` aqui mente: engole o `PermissionDenied` e parece "nada
-> encontrado".
+O Problema 3 (congelamento ocioso) também não apareceu: todos os `Kernel-Boot Id=20` da janela
+trazem `LastShutdownGood=true`, não há nenhum `Kernel-Power 41`, e as pastas de dump estão
+paradas desde antes da mudança:
+
+| Pasta | Arquivos | Mais recente |
+|---|---|---|
+| `C:\Windows\Minidump` | 3 | 24/08 10:26 — os três bugchecks `0x133` do `amdgpio2` |
+| `C:\Windows\LiveKernelReports` | 11 | 26/08 20:49 — ~5 h **antes** do teste começar |
+
+Isso descarta a alternativa que mais atrapalha a leitura: **a via de captura está provada viva.**
+Ela produziu 14 artefatos até cinco horas antes da mudança, então o silêncio desde 27/08 é
+ausência de evento, não instrumentação quebrada.
+
+> **Essa checagem exige Administrador, e checagem sem privilégio aqui mente.** As duas pastas
+> *negam acesso* — não devolvem vazio. Um `-ErrorAction SilentlyContinue` engole o
+> `PermissionDenied` e o resultado fica idêntico a "nada encontrado". Foi assim que uma análise
+> anterior concluiu que o Problema 3 não deixava rastro, quando havia 11 dumps na pasta. Use
+> uma consulta que distinga os casos:
+>
+> ```powershell
+> foreach ($p in 'C:\Windows\Minidump','C:\Windows\LiveKernelReports') {
+>   if (-not (Test-Path $p)) { "$p  ->  PASTA NAO EXISTE"; continue }
+>   try {
+>     $f = Get-ChildItem $p -Recurse -File -ErrorAction Stop
+>     "{0}  ->  LIDA OK, {1} arquivo(s) no total" -f $p, @($f).Count
+>     if ($f) { "   mais recente: " + ($f | Sort-Object LastWriteTime | Select-Object -Last 1).LastWriteTime }
+>   } catch { "{0}  ->  ERRO: {1}" -f $p, $_.Exception.Message }
+> }
+> ```
 
 ---
 
