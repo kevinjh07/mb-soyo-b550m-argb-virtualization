@@ -524,6 +524,7 @@ congelar em silêncio:
 |---|---|
 | Último evento do `System` | 22:12:43 |
 | Último sinal de vida (log `Application`) | 22:16:49, `edgeupdate` |
+| **Bugcheck** | **22:28:50** — `SystemTime` do dump, 12 min depois |
 | `1074` | **ausente** — ninguém pediu desligamento |
 | Bugcheck | `0x000000A0 INTERNAL_POWER_ERROR` (`0x618`, `0xffff920ba332f810`, `0xffffba014701d040`, `0x0`) |
 | Dump | `C:\WINDOWS\MEMORY.DMP`, 3,21 GB, 22:56:20 |
@@ -533,6 +534,35 @@ O `0xA0` é assinatura nova neste repositório — não é o `0x133` do desligam
 `0x193`/`0x141`. É erro interno do subsistema de energia. Numa placa que não suporta **nenhum**
 estado de baixo consumo, a única transição de energia que sobra com o PC ocioso é o monitor
 desligando, que é a hipótese principal desta seção.
+
+##### O que o dump mostra — e o que ele não mostra
+
+O minidump (`090126-24078-01.dmp`, `DumpType 4`, 225 drivers) foi lido pelo mesmo parser usado
+nos `0x133` — ver [Como achar o driver no dump](#como-achar-o-driver-no-dump). O resultado é o
+oposto do caso do GPIO:
+
+```
+Rip           ntoskrnl.exe+0x4F90B0     (base 0xFFFFF8059D800000)
+stack         303 slots capturados
+              0 (zero) frames fora do ntoskrnl.exe
+param1        0x618                     subtipo do INTERNAL_POWER_ERROR
+param2        0xFFFF920BA332F810        mesma regiao do stack, +183 MB
+param3        0xFFFFBA014701D040        outra regiao
+```
+
+**Não há driver de terceiro no stack.** No `0x133` o parser entregou `amdgpio2` e `msgpioclx` em
+seis frames; aqui os 303 slots são todos do kernel. A falha está no caminho de energia do próprio
+`ntoskrnl`, que é o que se espera quando o kernel detecta um estado de energia inconsistente
+imposto pela plataforma — e não quando um driver trava.
+
+Isso **reforça** a leitura de firmware para o Problema 3 e é o argumento a favor de atacar pela
+BIOS (teste 4) em vez de por driver.
+
+> **O limite honesto:** um dump de triagem guarda só a pilha da thread que bugcheckou. O `0xA0`
+> costuma ser levantado por um componente diferente do que está com o IRP de energia pendente, e
+> essa outra thread não está aqui. Quem teria isso é o `MEMORY.DMP` de 3,21 GB, com todas as
+> threads. Não foi analisado: o esforço é grande e o teste 4 é gratuito e mira o mesmo alvo. Se o
+> teste 4 falhar, o `MEMORY.DMP` passa a ser o próximo passo — ele continua em `C:\Windows`.
 | `Kernel-Power 41` no boot | sim | sim |
 
 **Não houve bugcheck**, mas isso não quer dizer que não há rastro. O `Event 41` traz
@@ -1021,8 +1051,8 @@ Em 01/09 a máquina caiu uma vez, e o padrão é o do Problema 3, não o do 2:
 ```
 22:12:43  ultimo evento do System
 22:16:49  ultimo sinal de vida (edgeupdate, log Application)
-   ...    silencio — nenhum 1074, ninguem pediu desligamento
-22:56:20  MEMORY.DMP terminou de ser escrito  (3,21 GB)
+22:28:50  BUGCHECK 0xA0        <- SystemTime do proprio dump
+   ...    28 min escrevendo 3,21 GB de MEMORY.DMP
 22:56:42  maquina volta sozinha (AutoReboot=1)
 ```
 
