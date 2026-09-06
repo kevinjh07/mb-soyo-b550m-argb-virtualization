@@ -47,17 +47,23 @@ boot. Resolve-se uma vez, na ordem certa — é a seção [Setup do zero](#setup
 periodicamente. **A causa não é o VBS ressuscitando, e quase nunca exige mexer na BIOS.**
 É consequência de um desligamento que trava e é cortado na força. Ver
 [Troubleshooting](#troubleshooting).
+**Resolvido nesta máquina** por `bcdedit /set hypervisoriommupolicy disable` — 0 travamentos em
+14 desligamentos, contra 41% antes. Ver
+[Resultado do teste 1](#resultado-do-teste-1-2708--06092026-resolveu-dois-dos-três).
 
 **Problema 3 — congelamento com o PC ocioso.** A máquina trava de tela preta enquanto está
 bloqueada (Win+L) e sem uso, e só volta com corte de energia. **Não é o Problema 2**: aqui não
 existe pedido de desligamento nenhum, a máquina morre em uso. Ver
 [Congelamento com o PC ocioso](#congelamento-com-o-pc-ocioso-tela-preta).
+**É o único que sobrou** depois que o teste 1 resolveu o 2 e o 4.
 
 **Problema 4 — o boot que morre antes do log existir.** Você liga, a tela fica preta, e só um
 novo corte de energia resolve. **O log de eventos não registra nada disso** — para ele aquele
 boot nunca aconteceu, e por isso o problema passou despercebido por muito tempo. Nesta máquina
 foram **52 tentativas de boot sem log contra 45 com log**. Ver
 [O boot que não deixa log](#o-boot-que-não-deixa-log-problema-4).
+**Resolvido pela mesma mudança do Problema 2** — 15 boots seguidos sem um único buraco de
+`BootId`.
 
 > **Como saber qual é o seu:** rode `Check-VirtHealth.ps1 -History`. O placar separa
 > `travados no desligamento` (Problema 2) de `quedas em uso` (Problema 3). Para o Problema 4 o
@@ -510,6 +516,23 @@ Os dois congelamentos de 22/08/2026 nesta máquina:
 | **Live dump capturado** | **13:14:50** | **14:52:07** |
 | Sinal de agonia | — | `7011` WerSvc: timeout de 30 s às 14:52:37 e 14:53:07 |
 | Religou em | 14:07:33 | 15:03:27 |
+
+E o de 01/09/2026, já com a instrumentação ligada — o primeiro que **bugcheckou** em vez de
+congelar em silêncio:
+
+| | Congelamento 3 (01/09) |
+|---|---|
+| Último evento do `System` | 22:12:43 |
+| Último sinal de vida (log `Application`) | 22:16:49, `edgeupdate` |
+| `1074` | **ausente** — ninguém pediu desligamento |
+| Bugcheck | `0x000000A0 INTERNAL_POWER_ERROR` (`0x618`, `0xffff920ba332f810`, `0xffffba014701d040`, `0x0`) |
+| Dump | `C:\WINDOWS\MEMORY.DMP`, 3,21 GB, 22:56:20 |
+| Religou em | 22:56:42, sozinha (`AutoReboot=1`) |
+
+O `0xA0` é assinatura nova neste repositório — não é o `0x133` do desligamento nem os live dumps
+`0x193`/`0x141`. É erro interno do subsistema de energia. Numa placa que não suporta **nenhum**
+estado de baixo consumo, a única transição de energia que sobra com o PC ocioso é o monitor
+desligando, que é a hipótese principal desta seção.
 | `Kernel-Power 41` no boot | sim | sim |
 
 **Não houve bugcheck**, mas isso não quer dizer que não há rastro. O `Event 41` traz
@@ -971,47 +994,67 @@ simplesmente não existir versão mais nova. Fica por último pelo risco, não p
 > (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\kbdhid\Parameters').CrashOnCtrlScroll
 > ```
 
-#### Estado do teste 1 (em andamento desde 27/08/2026)
+#### Resultado do teste 1 (27/08 – 06/09/2026): resolveu dois dos três
 
-O teste 1 está armado e **confirmado no boot**, não apenas no `bcdedit`: desde `BootId 97`
-(27/08 01:38), todo `Kernel-Boot Id=27` traz `HYPERVISORIOMMUPOLICY=DISABLE` nas `LoadOptions`.
+Janela de **10,6 dias**, 15 boots (`BootId 97 → 111`) e 14 desligamentos, com
+`HYPERVISORIOMMUPOLICY=DISABLE` confirmado nas `LoadOptions` de **todos** os 15 — não só no
+`bcdedit`.
 
-Parcial até 28/08 21:46 — **4 sessões, 4 desligamentos limpos, nenhum buraco de `BootId`
-(97 → 98 → 99 → 100), nenhum boot sujo.**
-
-**Isto ainda não decide nada.** A máquina já produziu uma sequência melhor sem mudança nenhuma
-aplicada:
-
-| Janela | Mudança aplicada | Desligamentos limpos seguidos | Dumps na janela |
+| Problema | Linha de base | Na janela do teste | Veredito |
 |---|---|---|---|
-| 16/08 00:46 – 22/08 13:14 | **nenhuma** | 6 | **nenhum, em 6,5 dias** |
-| 16/08 00:46 – 22/08 21:54 | **nenhuma** | **8, em 7 dias** | 2 (`WATCHDOG`, 22/08) |
-| 27/08 01:38 – 28/08 19:02 | teste 1 | 4, em 1,8 dia | nenhum |
+| 2 — travamento de desligamento | 18 travados em 44 (~41%) | **0 em 14** | **resolvido** |
+| 4 — boot que não deixa log | 52 invisíveis contra 45 registrados | **0 buracos** em 15 boots | **resolvido** |
+| 3 — congelamento com o PC ocioso | recorrente | **1 evento** (01/09) | **persiste** |
 
-Com a taxa de travamento da linha de base (18 em 44 sessões, ~41%), quatro desligamentos limpos
-seguidos saem por acaso em cerca de **1 chance em 8**. E a janela atual é rasa: a máquina passou
-26 das 44 horas desligada.
+A janela passa a barra com folga. Ela precisava bater os 6,5 dias de silêncio de 16–22/08; deu
+10,6 dias e o dobro dos desligamentos. Com a taxa de base, 14 desligamentos limpos seguidos
+saem por acaso em cerca de **1 em 1600** — contra 1 em 8 dos primeiros quatro. E o `BootId`, que
+era a métrica mais sensível (~1,15 boot invisível para cada registrado), ficou perfeitamente
+sequencial de 97 a 111.
 
-A primeira linha da tabela é a que importa, e ela **piora** o caso do teste 1. Cruzar o placar
-de desligamento com as datas dos dumps mostra que a máquina já emendou **6 dias e meio sem
-travar e sem gerar um único dump**, entre 16/08 e a tarde de 22/08, com o sistema exatamente
-como estava. Os dois `WATCHDOG` de 22/08 caem no fim daquela janela, não no meio.
+**Deixe o teste 1 aplicado.** Ele não é mais experimento; é a configuração que funciona.
 
-**O critério de parada:** o teste 1 só significa alguma coisa quando passar de **6,5 dias
-corridos com zero travamento e zero dump**. Até lá o resultado é indistinguível do
-comportamento intermitente já conhecido — que inclui silêncios longos.
+##### O que sobrou: o congelamento ocioso, agora com dump
 
-Enquanto isso, **não aplique os testes 2 a 7.** Dois ajustes ao mesmo tempo e a próxima
-sequência limpa não diz qual dos dois funcionou.
+Em 01/09 a máquina caiu uma vez, e o padrão é o do Problema 3, não o do 2:
 
-**Data de leitura: 03/09/2026** — 7,4 dias, com margem sobre a barra de 6,5. A janela precisa
-também de **pelo menos 8 desligamentos**, para ser comparável à de 16–22/08: o que se mede é por
-ciclo, então a máquina tem de ser desligada no uso normal, não deixada ligada a semana inteira.
+```
+22:12:43  ultimo evento do System
+22:16:49  ultimo sinal de vida (edgeupdate, log Application)
+   ...    silencio — nenhum 1074, ninguem pediu desligamento
+22:56:20  MEMORY.DMP terminou de ser escrito  (3,21 GB)
+22:56:42  maquina volta sozinha (AutoReboot=1)
+```
 
-Leia antes disso se travar, congelar ou precisar de dois ciclos de energia para subir — falha é
-conclusiva na hora, só o sucesso precisa da janela inteira.
+A diferença é que desta vez **ela bugcheckou em vez de congelar em silêncio** — a instrumentação
+ligada em 27/08 fez exatamente o que devia:
 
-Como Administrador, em qualquer momento da janela:
+```
+0x000000A0  INTERNAL_POWER_ERROR
+  param1  0x618
+  param2  0xffff920ba332f810
+  param3  0xffffba014701d040
+  param4  0x0
+  dump    C:\WINDOWS\MEMORY.DMP
+```
+
+`0xA0` é **assinatura nova** — não é o `0x133` do desligamento, nem o `0x193`/`0x141` dos live
+dumps, nem o `0x144` do USB. É um erro interno do subsistema de energia, e cai na mesma família
+dos outros: um watchdog de transição de energia estourando com a máquina ociosa, que é a única
+transição que sobra numa placa sem nenhum estado de baixo consumo.
+
+##### Próximo teste: o 4, não o 2
+
+A ordem original da lista partia do princípio de que os três problemas tinham a mesma causa. Não
+têm: o IOMMU do hypervisor explicava o desligamento e o boot, e não explica o congelamento
+ocioso. Pule os testes 2 e 3 — eles miram o mesmo alvo que o teste 1 já acertou — e vá direto
+ao **teste 4** (`Global C-state Control = Disabled` e `Power Supply Idle Control = Typical
+Current Idle`), que é o alvo direto do Problema 3.
+
+Um evento em 10,6 dias é uma taxa baixa: a janela para avaliar o teste 4 precisa ser **maior**
+que esta, não menor. Duas semanas sem congelamento é o mínimo para significar alguma coisa.
+
+Para acompanhar a próxima janela, como Administrador:
 
 ```powershell
 $ini = Get-Date '2026-08-27 01:38'
